@@ -53,8 +53,11 @@ class RolloutStorage:
             """Parameters of the action distribution (RL only)."""
 
             # For distillation
-            self.privileged_actions: torch.Tensor | None = None
-            """Privileged (teacher) actions (distillation only)."""
+            self.teacher_actions: torch.Tensor | None = None
+            """Teacher actions for distillation."""
+
+            self.teacher_latent_target: torch.Tensor | None = None
+            """Teacher latent used for feature distillation."""
 
             # For recurrent networks
             self.hidden_states: tuple[HiddenState, HiddenState] = (None, None)
@@ -82,8 +85,9 @@ class RolloutStorage:
             old_distribution_params: tuple[torch.Tensor, ...] | None = None,
             hidden_states: tuple[HiddenState, HiddenState] = (None, None),
             masks: torch.Tensor | None = None,
-            privileged_actions: torch.Tensor | None = None,
+            teacher_actions: torch.Tensor | None = None,
             dones: torch.Tensor | None = None,
+            teacher_latent_target: torch.Tensor | None = None,
         ) -> None:
             """Initialize a batch container over rollout data."""
             self.observations: TensorDict | None = observations
@@ -109,8 +113,11 @@ class RolloutStorage:
             """Batch of parameters of the old action distribution (RL only)."""
 
             # For distillation
-            self.privileged_actions: torch.Tensor | None = privileged_actions
-            """Batch of privileged (teacher) actions (distillation only)."""
+            self.teacher_actions: torch.Tensor | None = teacher_actions
+            """Batch of teacher actions for distillation."""
+
+            self.teacher_latent_target: torch.Tensor | None = teacher_latent_target
+            """Batch of teacher latents used for feature distillation."""
 
             self.dones: torch.Tensor | None = dones
             """Batch of done flags (distillation only)."""
@@ -153,7 +160,8 @@ class RolloutStorage:
 
         # For distillation
         if training_type == "distillation":
-            self.privileged_actions = torch.zeros(num_transitions_per_env, num_envs, *actions_shape, device=self.device)
+            self.teacher_actions = torch.zeros(num_transitions_per_env, num_envs, *actions_shape, device=self.device)
+            self.teacher_latent_targets: torch.Tensor | None = None
 
         # For reinforcement learning
         if training_type == "rl":
@@ -184,7 +192,15 @@ class RolloutStorage:
 
         # For distillation
         if self.training_type == "distillation":
-            self.privileged_actions[self.step].copy_(transition.privileged_actions)  # type: ignore
+            self.teacher_actions[self.step].copy_(transition.teacher_actions)  # type: ignore
+            target = transition.teacher_latent_target
+            if target is not None:
+                if self.teacher_latent_targets is None:
+                    with torch.inference_mode(False):
+                        self.teacher_latent_targets = torch.empty(
+                            self.num_transitions_per_env, *target.shape, dtype=target.dtype, device=self.device
+                        )
+                self.teacher_latent_targets[self.step].copy_(target)
 
         # For reinforcement learning
         if self.training_type == "rl":
@@ -217,8 +233,11 @@ class RolloutStorage:
         for i in range(self.num_transitions_per_env):
             yield RolloutStorage.Batch(
                 observations=self.observations[i],  # type: ignore
-                privileged_actions=self.privileged_actions[i],
+                teacher_actions=self.teacher_actions[i],
                 dones=self.dones[i],
+                teacher_latent_target=(
+                    self.teacher_latent_targets[i] if self.teacher_latent_targets is not None else None
+                ),
             )
 
     # For reinforcement learning with feedforward networks

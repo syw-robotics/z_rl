@@ -3,7 +3,7 @@
 import torch
 
 
-class SequenceReplayBuffer:
+class WindowReplayBuffer:
     def __init__(self, capacity_steps, num_envs, device):
         self.capacity = capacity_steps
         self.num_envs = num_envs
@@ -16,7 +16,7 @@ class SequenceReplayBuffer:
     def add(self, transition):
         if not self.data:
             self.data = {
-                k: torch.empty((self.capacity, *v.shape), dtype=v.dtype, device=self.device)
+                k: torch.empty_like(v.expand(self.capacity, *v.shape), device=self.device)
                 for k, v in transition.items()
             }
         for key, destination in self.data.items():

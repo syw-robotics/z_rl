@@ -304,25 +304,11 @@ class ZRlCNNModelCfg(ZRlMLPModelCfg):
         flatten: bool = True
         """Whether to flatten the output of the CNN. Defaults to True."""
 
-    @configclass
-    class CNNProjectionCfg:
-        hidden_dims: tuple[int] | list[int] = ()
-        """Optional hidden dimensions of the post-CNN projection MLP."""
-
-        output_dim: int = MISSING
-        """Output dimension of the post-CNN projection MLP."""
-
-        activation: str = "elu"
-        """The activation function for the post-CNN projection MLP."""
-
-        last_activation: str | None = None
-        """Optional last activation for the post-CNN projection MLP."""
-
     cnn_cfg: CNNCfg = MISSING
     """The configuration for the CNN(s)."""
 
-    cnn_projection_cfg: CNNProjectionCfg | None = None
-    """Optional configuration for a projection MLP applied after flattened CNN features."""
+    cnn_projection_cfg: dict | None = None
+    """Optional projection applied to the flattened CNN features."""
 
     cnn_init_weights: bool = False
     """Optional do Kaiming initialization to cnns."""
@@ -440,19 +426,19 @@ class ZRlComposablePpoAlgorithmCfg(ZRlPpoAlgorithmCfg):
 
 @configclass
 class ZRlEncoderEstimationPpoAlgorithmCfg(ZRlPpoAlgorithmCfg):
-    """Configuration for the encoder-estimation PPO algorithm variant."""
+    """Configuration for PPO with an auxiliary latent-to-privileged-obs estimation loss."""
 
     class_name: str = "EncoderEstimationPPO"
     """The algorithm class name. Defaults to EncoderEstimationPPO."""
 
-    estimation_loss_coef: float = 1.0
-    """The coefficient for the auxiliary estimation loss."""
-
     target_obs_group_name: str = "critic"
-    """The observation group used as the estimation target source."""
+    """Observation group containing the target privileged terms."""
 
     target_obs_term_names: list[str] = ["base_lin_vel"]
-    """The observation terms selected from ``target_obs_group_name`` as the estimation target."""
+    """Observation terms inside ``target_obs_group_name`` to regress."""
+
+    estimation_loss_coef: float = 1.0
+    """Coefficient for the auxiliary MSE estimation loss."""
 
 
 @configclass
@@ -525,18 +511,9 @@ class ZRlBaseRunnerCfg:
     .. note::
         This clipping is performed inside the :class:`ZRlVecEnvWrapper` wrapper.
     """
-
-    obs_group_concat_mode: Literal["term_major", "history_major"] = "term_major"
-    """Concatenation layout for dict-based observation groups. Defaults to ``"term_major"``.
-
-    - ``"term_major"``: Concatenate each term as-is in term order (Isaac Lab default layout).
-    - ``"history_major"``: Reorder compatible vector history terms into a history-major flat layout.
-
-    .. note::
-        ``"history_major"`` only applies to compatible dict observation groups and requires
-        ``concatenate_terms=False`` in Isaac Lab's observation group configuration.
-        Incompatible groups will fall back to term-major behavior.
-    """
+    
+    compute_command_metric_interval: int = 10
+    """The number of iterations between computing the command metric."""
 
     check_for_nan: bool = False
     """Whether to check for NaN values coming from the environment."""
@@ -611,7 +588,8 @@ class ZRlOnPolicyRunnerCfg(ZRlBaseRunnerCfg):
     torch_compile_mode: str | None = None
     """Optional torch.compile mode for the actor and critic networks.
 
-    ``None`` (default) disables compilation. Supported values are ``"default"`` and
-    ``"max-autotune-no-cudagraphs"``. The CUDA-graph modes (``"reduce-overhead"`` and
+    ``None`` (default) disables compilation. On long runs with stable batch shapes, ``"default"``
+    may reduce iteration time after warm-up. ``"max-autotune-no-cudagraphs"`` spends additional startup
+    time benchmarking kernels. The CUDA-graph modes (``"reduce-overhead"`` and
     ``"max-autotune"``) are not compatible with the multi-model PPO forward pattern.
     """

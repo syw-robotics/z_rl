@@ -49,7 +49,7 @@ def test_autoregressive_fit_reduces_held_out_error():
         state=s[:, None].expand(-1, 3, -1),
         next_state=torch.stack(targets, 1),
         action=a,
-        context=torch.zeros(64, 3, 1),
+        wm_context=torch.zeros(64, 3, 1),
         mask=torch.ones(64, 3),
     )
     training = {key: value[:48] for key, value in window.items()}

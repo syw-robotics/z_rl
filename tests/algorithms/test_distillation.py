@@ -64,7 +64,7 @@ def _fill_distillation_storage(alg: Distillation, obs: TensorDict) -> None:
         t.observations = obs
         t.hidden_states = (None, None)
         t.actions = alg.student(obs).detach()
-        t.privileged_actions = alg.teacher(obs).detach()
+        t.teacher_actions = alg.teacher(obs).detach()
         t.rewards = torch.randn(NUM_ENVS)
         t.dones = torch.zeros(NUM_ENVS)
         alg.storage.add_transition(t)

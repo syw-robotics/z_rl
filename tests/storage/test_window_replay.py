@@ -1,9 +1,9 @@
 import torch
-from z_rl.storage.sequence_replay import SequenceReplayBuffer
+from z_rl.storage.window_replay import WindowReplayBuffer
 
 
 def test_wrapped_windows_include_terminal_step_but_never_reset_target():
-    replay = SequenceReplayBuffer(4, 2, "cpu")
+    replay = WindowReplayBuffer(4, 2, "cpu")
     for t in range(7):
         replay.add(
             dict(

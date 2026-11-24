@@ -263,7 +263,11 @@ def check_nan(obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor) -> No
 
 
 def compile_model(model: torch.nn.Module, mode: str | None = None) -> torch.nn.Module:
-    """Compile a model when requested, rejecting CUDA-graph modes that break PPO-style multi-model calls."""
+    """Compile a model when requested, rejecting CUDA-graph modes that break PPO-style multi-model calls.
+
+    The first call pay the extra compilation cost, repeated forwards then run faster.
+    Hence, whether opening compile is a trade off if the warmup compilation time also counts.
+    """
     if mode is None:
         return model
     if mode in ("reduce-overhead", "max-autotune"):
@@ -496,7 +500,7 @@ def bind_matching_fields(spec: object, cfg: dict, *, exclude: Iterable[str] = ()
     ``ZRlMLPEncoderModelCfg.encoder_latent_dim`` are not ``MLPModel`` arguments; this copies them onto the latent
     spec before ``MLPModel.__init__`` sees the kwargs.
 
-    The same flattening is used for algorithm configs: ``estimation_loss_coef`` sits next to PPO
+    The same flattening is used for algorithm configs: ``expert_balance_loss_coef`` sits next to PPO
     hyperparameters, and ``ComposablePPO.build_loss_spec`` binds it onto the loss spec.
     """
     names = spec_init_field_names(spec) - set(exclude)

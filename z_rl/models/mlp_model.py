@@ -126,8 +126,10 @@ class MLPModel(nn.Module):
             was provided) and defaults to ``False``, meaning that even stochastic models will return deterministic
             outputs by default.
         """
-        output, _ = self.forward_with_context(obs, masks, hidden_state, stochastic_output)
-        return output
+        # If observations are padded for recurrent training but the model is non-recurrent, unpad the observations
+        obs = unpad_trajectories(obs, masks) if masks is not None and not self.is_recurrent else obs
+        latent = self.get_latent(obs, masks, hidden_state)
+        return self.forward_from_latent(latent, stochastic_output)
 
     def forward_with_context(
         self,
@@ -148,15 +150,16 @@ class MLPModel(nn.Module):
         obs = unpad_trajectories(obs, masks) if masks is not None and not self.is_recurrent else obs
         # Get MLP input latent
         latent = self.get_latent(obs, masks, hidden_state)
-        # MLP forward pass
-        mlp_output = self.head(latent)
-        context = {"latent": latent}
-        if self.distribution is not None:
-            if stochastic_output:
-                self.distribution.update(mlp_output)
-                return self.distribution.sample(), context
-            return self.distribution.deterministic_output(mlp_output), context
-        return mlp_output, context
+        return self.forward_from_latent(latent, stochastic_output), {"latent": latent}
+
+    def forward_from_latent(self, latent: torch.Tensor, stochastic_output: bool = False) -> torch.Tensor:
+        output = self.head(latent)
+        if self.distribution is None:
+            return output
+        if stochastic_output:
+            self.distribution.update(output)
+            return self.distribution.sample()
+        return self.distribution.deterministic_output(output)
 
     def get_latent(
         self, obs: TensorDict, masks: torch.Tensor | None = None, hidden_state: HiddenState = None
@@ -182,9 +185,9 @@ class MLPModel(nn.Module):
         return self.distribution.mean
 
     @property
-    def output_std(self) -> torch.Tensor:
-        """Return the standard deviation of the current output distribution."""
-        return self.distribution.std
+    def output_std(self) -> torch.Tensor | None:
+        """Return the output standard deviation, or None if no distribution is configured."""
+        return None if self.distribution is None else self.distribution.std
 
     @property
     def output_entropy(self) -> torch.Tensor:

@@ -4,7 +4,6 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import torch.nn as nn
-from tensordict import TensorDict
 
 from z_rl.models.composition import ComposableModel, GroupObsLatentAdapter, LatentSpec
 from z_rl.modules import EmpiricalNormalization, MLP

@@ -82,8 +82,8 @@ class GroupObsLatentAdapter(nn.Module):
     ``concat(encoded_i) -> optional last-frame policy obs``.
 
     Use this for heterogeneous streams such as proprioception and exteroception.
-    Runtime ``forward`` always receives a ``TensorDict``. ONNX export uses ``as_export_module()``,
-    which splits the concatenated tensor back into groups.
+    Training passes a ``TensorDict`` to ``forward``. ONNX export uses ``as_export_module()``,
+    which splits tensor inputs back into observation groups.
 
     ``append_obs`` matches ``ObsLatentAdapter``: typically
     ``resolve_obs_temporal_selector(append_obs_group, "last", ...)``. It is applied to the
@@ -118,21 +118,24 @@ class GroupObsLatentAdapter(nn.Module):
                 self._obs_normalizer_updates.append((group, update))
         self.append_obs = append_obs
 
-    def forward(self, obs: TensorDict) -> torch.Tensor:
-        return self.encode_groups(obs)
+        # Per-group slices into the concatenated latent (excludes appended obs).
+        # Usage (e.g. auxiliary loss on a single encoder branch):
+        #     scan_latent = latent[..., adapter.group_latent_slices["scan"]]
+        # Custom encoders outside Identity/Linear/Sequential should expose `output_dim: int`
+        # so slices can be inferred at init time; otherwise this dict stays empty.
+        self.group_latent_slices: dict[str, slice] = _build_group_latent_slices(
+            self.obs_groups, self.obs_group_dims, self.encoders
+        )
 
-    def encode_groups(self, obs: TensorDict) -> torch.Tensor:
-        encoded_latents: list[torch.Tensor] = []
-        append_group_obs = None
-        for group in self.obs_groups:
-            normalized = self.obs_normalizers[group](obs[group])
-            encoded_latents.append(self.encoders[group](normalized))
-            if self.append_obs is not None and group == self.append_obs_group:
-                append_group_obs = normalized
-        latent = torch.cat(encoded_latents, dim=-1)
-        if self.append_obs is None:
-            return latent
-        return torch.cat([latent, self.append_obs.select(append_group_obs)], dim=-1)
+    def forward(self, obs: TensorDict) -> torch.Tensor:
+        # normalize
+        normalized = {group: self.obs_normalizers[group](obs[group]) for group in self.obs_groups}
+        # encode and concat
+        latents = [self.encoders[group](normalized[group]) for group in self.obs_groups]
+        # append obs at the end if specified 
+        if self.append_obs is not None:
+            latents.append(self.append_obs.select(normalized[self.append_obs_group]))
+        return latents[0] if len(latents) == 1 else torch.cat(latents, dim=-1)
 
     def update_normalization(self, obs: TensorDict) -> None:
         for group, update in self._obs_normalizer_updates:
@@ -166,7 +169,7 @@ class _GroupObsLatentAdapterExport(nn.Module):
             dict(zip(adapter.obs_groups, x.split(adapter.obs_group_dims, dim=-1))),
             batch_size=x.shape[:-1],
         )
-        return adapter.encode_groups(obs)
+        return adapter(obs)
 
 
 def _as_group_modules(modules: Mapping[str, nn.Module], obs_groups: list[str], kind: str) -> nn.ModuleDict:
@@ -175,3 +178,36 @@ def _as_group_modules(modules: Mapping[str, nn.Module], obs_groups: list[str], k
             f"`{kind}` must declare every obs group, got {sorted(modules)} vs obs_groups={obs_groups}."
         )
     return nn.ModuleDict({group: modules[group] for group in obs_groups})
+
+
+def _infer_encoder_output_dim(module: nn.Module, input_dim: int) -> int | None:
+    """Statically infer the last-dim output width of an encoder module."""
+    if isinstance(module, nn.Identity):
+        return input_dim
+    if isinstance(getattr(module, "output_dim", None), int):
+        return module.output_dim
+    if isinstance(module, nn.Linear):
+        return module.out_features
+    if isinstance(module, nn.Sequential):
+        for sub in reversed(module):
+            if not isinstance(sub, nn.Identity):
+                width = _infer_encoder_output_dim(sub, input_dim)
+                if width is not None:
+                    return width
+        return input_dim if all(isinstance(sub, nn.Identity) for sub in module) else None
+    return None
+
+
+def _build_group_latent_slices(
+    obs_groups: Sequence[str], obs_group_dims: Sequence[int], encoders: Mapping[str, nn.Module]
+) -> dict[str, slice]:
+    """Compute each observation group's slice in the concatenated latent at init time."""
+    slices: dict[str, slice] = {}
+    offset = 0
+    for group, input_dim in zip(obs_groups, obs_group_dims):
+        width = _infer_encoder_output_dim(encoders[group], input_dim)
+        if width is None:
+            return {}
+        slices[group] = slice(offset, offset + width)
+        offset += width
+    return slices

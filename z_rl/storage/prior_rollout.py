@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 from tensordict import TensorDict, TensorDictBase
 
-from .sequence_replay import SequenceReplayBuffer
+from .window_replay import WindowReplayBuffer
 
 
 def _scalar(td, key):
@@ -105,7 +105,7 @@ def load_prior_rollout(
         data.update(return_to_go=returns[:size], steps_to_go=steps[:size])
     if include_is_init:
         data["is_init"] = is_init[:size]
-    replay = SequenceReplayBuffer(size, td.batch_size[1], "cpu")
+    replay = WindowReplayBuffer(size, td.batch_size[1], "cpu")
     replay.data = data
     replay.size = size
     return replay

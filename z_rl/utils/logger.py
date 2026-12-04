@@ -60,8 +60,6 @@ class Logger:
 
         # Create buffers
         self.ep_extras = []
-        self._deferred_episodes = []
-        self._deferred_extras = {}
         self.rewbuffer = deque(maxlen=100)
         self.lenbuffer = deque(maxlen=100)
         self.cur_reward_sum = torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
@@ -118,9 +116,6 @@ class Logger:
         extras: dict,
     ) -> None:
         """Add metrics from the environment step to the buffers."""
-        if self.writer is not None and self.cfg.get("defer_env_logs", False):
-            self._defer_env_step(rewards, dones, extras)
-            return
         if self.writer is not None:
             # Update rewards and episode length
             self.cur_reward_sum += rewards
@@ -135,7 +130,7 @@ class Logger:
                 self.cur_reward_sum[done_mask] = 0
                 self.cur_episode_length[done_mask] = 0
 
-            # Deferred env logs reuse done_mask instead of synchronizing once in the adaptor.
+            # Filter per-environment metrics with the same done mask.
             ep_info = extras.get("episode", extras.get("log"))
             log_on_done = bool(extras.get("log_on_done"))
             any_done = done_mask.any()
@@ -148,47 +143,6 @@ class Logger:
                         for key, value in ep_info.items()
                     }
                 self.ep_extras.append(ep_info)
-
-    def _defer_env_step(self, rewards, dones, extras):
-        self.cur_reward_sum += rewards
-        self.cur_episode_length += 1
-        done = dones.squeeze(-1) > 0
-        self._deferred_episodes.append(torch.stack((self.cur_reward_sum, self.cur_episode_length, done)))
-        self.cur_reward_sum.mul_(~done)
-        self.cur_episode_length.mul_(~done)
-        ep_info = extras.get("episode", extras.get("log", {}))
-        if extras.get("log_on_done") and ep_info:
-            # All deferred manager metrics have one scalar per environment. Reduce
-            # them together instead of launching reductions separately for each key.
-            keys = tuple(ep_info)
-            if not hasattr(self, "_deferred_scales"):
-                self._deferred_scales = torch.tensor([extras.get("log_scale", {}).get(key, 1.0) for key in keys], device=self.device)
-            values = torch.stack([value.detach().reshape(self.num_envs) for value in ep_info.values()])
-            total = (values * done).sum(-1) * self._deferred_scales
-            count = done.sum().expand_as(total)
-            if keys not in self._deferred_extras:
-                self._deferred_extras[keys] = torch.zeros((len(keys), 2), device=self.device)
-            self._deferred_extras[keys].add_(torch.stack((total, count), -1))
-        else:
-            for key, value in ep_info.items():
-                value = torch.as_tensor(value, device=self.device).detach()
-                if (key,) not in self._deferred_extras:
-                    self._deferred_extras[(key,)] = torch.zeros((1, 2), device=self.device)
-                self._deferred_extras[(key,)].add_(torch.stack((value.sum(), value.new_tensor(value.numel()))))
-
-    def _flush_env_steps(self):
-        if not self._deferred_episodes:
-            return
-        episodes = torch.stack(self._deferred_episodes).cpu()
-        completed = episodes[:, 2].bool()
-        self.rewbuffer.extend(episodes[:, 0][completed].tolist())
-        self.lenbuffer.extend(episodes[:, 1][completed].tolist())
-        if self._deferred_extras:
-            keys = [key for group in self._deferred_extras for key in group]
-            totals = torch.cat(list(self._deferred_extras.values())).cpu()
-            self.ep_extras.append({key: total / count for key, (total, count) in zip(keys, totals) if count > 0})
-        self._deferred_episodes.clear()
-        self._deferred_extras.clear()
 
     def log(
         self,
@@ -204,12 +158,12 @@ class Logger:
         width: int = 80,
         pad: int = 40,
         collection_size: int | None = None,
+        training_counters: dict[str, int] | None = None,
     ) -> None:
         """Log the training metrics to the logging service and print them to the console.
 
         If videos are available, they are uploaded to the logging service as well.
         """
-        self._flush_env_steps()
         if self.writer is not None:
             if collection_size is None:
                 collection_size = self.cfg["num_steps_per_env"] * self.num_envs * self.gpu_world_size
@@ -277,9 +231,16 @@ class Logger:
             run_name = self.cfg.get("run_name")
             log_string += f"""{"Run name:":>{pad}} {run_name}\n""" if run_name else ""
 
+            if training_counters:
+                for name, count in training_counters.items():
+                    self.writer.add_scalar(f"Train/{name}", count, it)
+                    label = name.replace("_", " ").capitalize() + ":"
+                    log_string += f"{label:>{pad}} {count}\n"
+            else:
+                log_string += f"""{"Total steps:":>{pad}} {self.tot_timesteps} \n"""
+
             # Print performance
             log_string += (
-                f"""{"Total steps:":>{pad}} {self.tot_timesteps} \n"""
                 f"""{"Steps per second:":>{pad}} {fps:.0f} \n"""
                 #  f"""{"Collection time:":>{pad}} {collect_time:.3f}s \n"""
                 #  f"""{"Learning time:":>{pad}} {learn_time:.3f}s \n"""

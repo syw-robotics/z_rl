@@ -291,7 +291,7 @@ class TestDistillationStorage:
             t.observations = obs
             t.hidden_states = (None, None)
             t.actions = torch.randn(NUM_ENVS, NUM_ACTIONS)
-            t.privileged_actions = torch.randn(NUM_ENVS, NUM_ACTIONS)
+            t.teacher_actions = torch.randn(NUM_ENVS, NUM_ACTIONS)
             t.rewards = torch.randn(NUM_ENVS)
             t.dones = torch.zeros(NUM_ENVS)
             storage.add_transition(t)

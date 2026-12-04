@@ -3,7 +3,7 @@
 import torch
 
 
-class SequenceReplayBuffer:
+class WindowReplayBuffer:
     def __init__(self, capacity_steps, num_envs, device):
         self.capacity = capacity_steps
         self.num_envs = num_envs

@@ -117,6 +117,8 @@ class PPO:
         # PPO components
         self.actor = actor.to(self.device)
         self.critic = critic.to(self.device)
+
+        # Keep the unwrapped modules for stable checkpoint keys and policy export.
         self._raw_actor = self.actor
         self._raw_critic = self.critic
 
@@ -369,8 +371,9 @@ class PPO:
     def forward_actor_for_update(self, minibatch: RolloutStorage.Batch) -> None:
         """Run the actor forward pass used by update-time loss computation.
 
-        Subclasses may override this to expose differentiable forward context for additional loss specs while keeping
-        the base PPO loss computation unchanged.
+        Calling forward_with_context directly bypasses the compiled module call. Auxiliary losses such as
+        latent regression reuse the differentiable features from this pass, avoiding a second encoder pass.
+        Subclasses may override this method to expose additional intermediates.
         """
         self.actor_forward_context = None
         _, self.actor_forward_context = self.actor.forward_with_context(

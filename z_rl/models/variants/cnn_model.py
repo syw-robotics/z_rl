@@ -13,9 +13,10 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from z_rl.modules import CNN, EmpiricalNormalization, MLP
+from z_rl.modules import CNN, EmpiricalNormalization
+from z_rl.modules.projection import build_projection
 from z_rl.models.composition import ComposableModel, GroupObsLatentAdapter, LatentSpec
-from z_rl.utils import ObsSelector, resolve_nn_activation, resolve_obs_temporal_selector
+from z_rl.utils import ObsSelector, resolve_obs_temporal_selector
 
 
 class CNNObsLatentAdapter(GroupObsLatentAdapter):
@@ -42,7 +43,7 @@ class CNNObsLatentAdapter(GroupObsLatentAdapter):
         )
         self.image_obs_group = image_obs_group
         self.image_shape = image_shape
-        self.vector_groups = [group for group in self.obs_groups if group != image_obs_group]
+        self.vector_groups = [group for group in self.obs_groups if group != image_obs_group]  # 1D groups
         self.vector_dims = tuple(
             int(dim) for group, dim in zip(self.obs_groups, self.obs_group_dims) if group != image_obs_group
         )
@@ -50,8 +51,7 @@ class CNNObsLatentAdapter(GroupObsLatentAdapter):
     @property
     def cnn(self) -> nn.Module:
         """CNN stem of the 2D-group encoder."""
-        encoder = self.encoders[self.image_obs_group]
-        return encoder[0] if isinstance(encoder, nn.Sequential) else encoder
+        return self.encoders[self.image_obs_group][0]
 
     def as_export_module(self) -> nn.Module:
         """Return a tensor-only packing module; training ``forward`` stays TensorDict-based."""
@@ -87,13 +87,6 @@ class CNNLatentSpec(LatentSpec):
 
     def validate(self, model: nn.Module) -> None:
         """Require an explicit 2D ``image_obs_group`` and at least one remaining 1D group."""
-        if self.cnn_cfg and all(isinstance(value, dict) for value in self.cnn_cfg.values()):
-            raise ValueError(
-                "`CNNLatentSpec` accepts a single `cnn_cfg` dict; encoding multiple 2D observation groups "
-                "is not supported."
-            )
-        if self.cnn_projection_cfg and all(isinstance(value, dict) for value in self.cnn_projection_cfg.values()):
-            raise ValueError("`CNNLatentSpec` accepts a single `cnn_projection_cfg` dict.")
         if self.image_obs_group not in model.obs_groups:
             raise ValueError(
                 f"`CNNLatentSpec.image_obs_group` must be one of {list(model.obs_groups)}, "
@@ -105,11 +98,6 @@ class CNNLatentSpec(LatentSpec):
                 f"got shape {model.obs_group_shapes[self.image_obs_group]}."
             )
         vector_groups = [name for name in model.obs_groups if name != self.image_obs_group]
-        if not vector_groups:
-            raise ValueError(
-                "`CNNLatentSpec` requires at least one 1D observation group besides "
-                f"`image_obs_group` '{self.image_obs_group}'."
-            )
         for name in vector_groups:
             if len(model.obs_group_shapes[name]) != 1:
                 raise ValueError(
@@ -187,39 +175,25 @@ class CNNLatentSpec(LatentSpec):
         cnn = CNN(input_dim=(int(height), int(width)), input_channels=int(channels), **self.cnn_cfg)
         if cnn.output_channels is not None:
             raise ValueError("The output of the CNN must be flattened before passing it to the MLP.")
-        projector, self._cnn_latent_dim = _make_projector(int(cnn.output_dim), self.cnn_projection_cfg)
+        cnn_dim = int(cnn.output_dim)
+        projector = build_projection(cnn_dim, self.cnn_projection_cfg)
+        self._cnn_latent_dim = cnn_dim if self.cnn_projection_cfg is None else int(self.cnn_projection_cfg["output_dim"])
         return nn.Sequential(cnn, projector)
 
 
 class _CNNObsImageExport(nn.Module):
-    """ONNX packing: concat 1D groups as ``obs``, keep the image at native rank, then reuse group modules."""
+    """Unpack the ONNX vector input and image for the shared group adapter."""
 
     def __init__(self, adapter: CNNObsLatentAdapter) -> None:
         super().__init__()
-        self.obs_groups = list(adapter.obs_groups)
-        self.image_obs_group = adapter.image_obs_group
-        self.vector_groups = list(adapter.vector_groups)
-        self.vector_dims = adapter.vector_dims
-        self.encoders = adapter.encoders
-        self.normalizers = adapter.obs_normalizers
-        self.append_obs = adapter.append_obs
-        self.append_obs_group = adapter.append_obs_group
+        self._adapter = adapter
 
     def forward(self, obs: torch.Tensor, image: torch.Tensor) -> torch.Tensor:
         """Split packed ``obs`` back into 1D groups, then encode with the image."""
-        tensors = dict(zip(self.vector_groups, obs.split(self.vector_dims, dim=-1)))
-        tensors[self.image_obs_group] = image
-        encoded = []
-        append_group_obs = None
-        for group in self.obs_groups:
-            x = self.normalizers[group](tensors[group])
-            encoded.append(self.encoders[group](x))
-            if group == self.append_obs_group:
-                append_group_obs = x
-        latent = torch.cat(encoded, dim=-1)
-        if self.append_obs is None:
-            return latent
-        return torch.cat([latent, self.append_obs.select(append_group_obs)], dim=-1)
+        adapter = self._adapter
+        groups = dict(zip(adapter.vector_groups, obs.split(adapter.vector_dims, dim=-1)))  # vector groups
+        groups[adapter.image_obs_group] = image  # image group
+        return adapter(groups)
 
 
 class CNNModel(ComposableModel):
@@ -230,22 +204,3 @@ class CNNModel(ComposableModel):
     def init_cnn_weights(self) -> None:
         """Initialize the CNN encoder with Kaiming initialization."""
         self.latent_adapter.cnn.init_cnn_weights()
-
-
-def _make_projector(input_dim: int, cfg: dict[str, Any] | None) -> tuple[nn.Module, int]:
-    """Build the optional post-CNN projection and return it with its output width."""
-    if cfg is None:
-        return nn.Identity(), input_dim
-    projector_cfg = dict(cfg)
-    output_dim = int(projector_cfg.pop("output_dim"))
-    hidden_dims = projector_cfg.pop("hidden_dims", [])
-    activation = projector_cfg.pop("activation", "elu")
-    last_activation = projector_cfg.pop("last_activation", None)
-    if projector_cfg:
-        raise ValueError(f"Unsupported CNN projection configuration keys: {list(projector_cfg.keys())}")
-    if hidden_dims:
-        return MLP(input_dim, output_dim, hidden_dims, activation, last_activation), output_dim
-    layers: list[nn.Module] = [nn.Linear(input_dim, output_dim)]
-    if last_activation is not None:
-        layers.append(resolve_nn_activation(last_activation))
-    return nn.Sequential(*layers), output_dim

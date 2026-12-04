@@ -10,14 +10,14 @@ The core algorithm classes are:
 - `PPO`: on-policy reinforcement learning with actor/critic models and rollout-based updates.
 - `SAC`: off-policy continuous control with a squashed Gaussian actor and twin action-value networks.
 - `Distillation`: behavior-cloning style training where a student model learns to match a teacher model.
-- `EncoderEstimationPPO`: `ComposablePPO` preset with encoder-latent estimation enabled.
+- `EncoderEstimationPPO`: `PPO` subclass with an auxiliary MSE loss regressing leading actor latent entries onto selected privileged observation terms.
 - `MoEPPO`: `ComposablePPO` preset with MoE gate-entropy and expert-balance regularizers.
 
 The preferred explicit extension path is now the composition API:
 
 - `composition/composable_ppo.py`: PPO that installs a `loss_spec` from config or `loss_spec_class`
 - `composition/specs.py`: contract for extra optimization or logging terms
-- `variants/`: named presets (`MoEPPO`, `EncoderEstimationPPO`) and their loss specs
+- `variants/`: named PPO variants (`EncoderEstimationPPO`, `MoEPPO`) and variant-specific loss specs
 
 ## Current Structure
 
@@ -254,7 +254,7 @@ Important contract:
 - keys in `opt_losses` are weighted in `PPO.update()` by an attribute named `<key>_coef` if it exists
 - custom loss keys must not collide with base PPO keys such as `surrogate_loss`, `value_loss`, or `entropy`
 
-Named presets (`MoEPPO`, `EncoderEstimationPPO`) set `loss_spec_class` so existing `class_name` values keep working.
+Named presets (such as `MoEPPO`) set `loss_spec_class` so existing `class_name` values keep working.
 Subclass `ComposablePPO` only when the spec cannot express the behavior, for example a custom `act()`.
 
 The shared `ComposablePPO.construct_algorithm(...)` builder handles actor/critic/storage assembly so variants do not
@@ -271,8 +271,8 @@ Use these files as the canonical examples:
 - `ppo.py`: base PPO training loop, KL scheduling, symmetry integration, and checkpoint I/O
 - `composition/composable_ppo.py`: shared composition builder for PPO variants
 - `composition/specs.py`: contract for PPO loss extensions
-- `variants/encoder_estimation_ppo.py`: predefined algorithm variant and its `EncoderEstimationLossSpec`
-- `variants/moe_ppo.py`: predefined algorithm variant and its `MoERoutingLossSpec`
+- `variants/encoder_estimation_ppo.py`: `PPO` subclass adding an auxiliary latent-to-privileged-obs estimation loss
+- `variants/moe_ppo.py`: predefined `ComposablePPO` variant and its `MoERoutingLossSpec`
 - `distillation.py`: student/teacher distillation loop with gradient accumulation
 
 ## Maintenance Notes

@@ -5,7 +5,7 @@
 
 """Learning algorithms."""
 
-from .variants import EncoderEstimationLossSpec, EncoderEstimationPPO, MoEPPO, MoERoutingLossSpec
+from .variants import EncoderEstimationPPO, MoEPPO, MoERoutingLossSpec
 from .ppo import PPO
 from .sac.sac import SAC
 from .sac.rlpd import BTXRLPD, RLPD
@@ -22,7 +22,6 @@ __all__ = [
     "ComposablePPO",
     "PPOLossSpec",
     "EncoderEstimationPPO",
-    "EncoderEstimationLossSpec",
     "MoEPPO",
     "MoERoutingLossSpec",
 ]

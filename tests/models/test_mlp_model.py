@@ -453,6 +453,57 @@ class TestGroupObsLatentAdapter:
                 obs_normalizers={"prop": nn.Identity(), "scan": nn.Identity()},
             )
 
+    def test_group_latent_slices_computed_at_init(self) -> None:
+        class _CustomEncoderWithAttr(nn.Module):
+            output_dim = 6
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return torch.zeros(*x.shape[:-1], self.output_dim)
+
+        adapter = GroupObsLatentAdapter(
+            obs_groups=["policy", "scan", "custom"],
+            obs_group_dims=(8, 4, 3),
+            encoders={
+                "policy": nn.Sequential(nn.Linear(8, 5), nn.ELU()),
+                "scan": nn.Identity(),
+                "custom": _CustomEncoderWithAttr(),
+            },
+            obs_normalizers={"policy": nn.Identity(), "scan": nn.Identity(), "custom": nn.Identity()},
+            append_obs=ObsSelector(slice(6, 8)),
+        )
+        # Slices are available immediately after __init__, before any forward pass.
+        assert adapter.group_latent_slices == {
+            "policy": slice(0, 5),
+            "scan": slice(5, 9),
+            "custom": slice(9, 15),
+        }
+        obs = TensorDict(
+            {"policy": torch.randn(2, 8), "scan": torch.randn(2, 4), "custom": torch.randn(2, 3)},
+            batch_size=[2],
+        )
+        latent = adapter(obs)
+        assert torch.allclose(latent[..., adapter.group_latent_slices["policy"]], adapter.encoders["policy"](obs["policy"]))
+        assert torch.allclose(latent[..., adapter.group_latent_slices["scan"]], obs["scan"])
+        assert latent[..., adapter.group_latent_slices["custom"]].shape == (2, 6)
+
+    def test_unknown_custom_encoder_leaves_slices_empty_without_failing_init(self) -> None:
+        class _OpaqueEncoder(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.proj = nn.Linear(4, 3)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.proj(x)
+
+        adapter = GroupObsLatentAdapter(
+            obs_groups=["scan"],
+            obs_group_dims=(4,),
+            encoders={"scan": _OpaqueEncoder()},
+            obs_normalizers={"scan": nn.Identity()},
+        )
+        assert adapter.group_latent_slices == {}
+        assert adapter(TensorDict({"scan": torch.randn(2, 4)}, batch_size=[2])).shape == (2, 3)
+
 
 class TestModuleCheckpoints:
     """Per-child checkpoint entries used to initialize one module from another model."""

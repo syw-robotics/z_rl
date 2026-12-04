@@ -12,7 +12,7 @@ from tensordict import TensorDict
 from torch import Tensor, nn
 
 from z_rl.env import VecEnv
-from z_rl.storage.sequence_replay import SequenceReplayBuffer
+from z_rl.storage.window_replay import WindowReplayBuffer
 from z_rl.utils.checkpoint import model_checkpoint_entries
 
 
@@ -43,7 +43,7 @@ class SACBase(ABC):
         if not 1 <= n_steps <= capacity or not 0 <= learning_starts <= capacity * num_envs:
             raise ValueError("The SAC replay capacity must cover n_steps and learning_starts.")
         self.device = device
-        self.replay = SequenceReplayBuffer(capacity, num_envs, device)
+        self.replay = WindowReplayBuffer(capacity, num_envs, device)
         self.learning_starts = learning_starts
         self.n_steps = n_steps
         self.batch_size = batch_size

@@ -5,6 +5,7 @@
 
 """Environment definition."""
 
+from .model_env import ModelEnv, ModelEnvTask
 from .vec_env import VecEnv
 
-__all__ = ["VecEnv"]
+__all__ = ["ModelEnv", "ModelEnvTask", "VecEnv"]

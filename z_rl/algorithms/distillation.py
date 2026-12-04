@@ -75,6 +75,8 @@ class Distillation:
         # Distillation components
         self.student = student.to(self.device)
         self.teacher = teacher.to(self.device)
+
+        # Keep the unwrapped modules for stable checkpoint keys and policy export.
         self._raw_student = self.student
         self._raw_teacher = self.teacher
 
@@ -127,7 +129,7 @@ class Distillation:
         """Sample actions and store transition data."""
         # Compute the actions
         self.transition.actions = self.student(obs, stochastic_output=self.student_stochastic_output).detach()
-        self.transition.privileged_actions = self.teacher(obs).detach()
+        self.transition.teacher_actions = self.teacher(obs).detach()
         # Record the observations
         self.transition.observations = obs
         return self.transition.actions  # type: ignore
@@ -170,7 +172,7 @@ class Distillation:
                     actions = self.student(batch.observations, stochastic_output=self.student_stochastic_output)
 
                     # Behavior cloning loss
-                    behavior_loss = self.loss_fn(actions, batch.privileged_actions)
+                    behavior_loss = self.loss_fn(actions, batch.teacher_actions)
 
                 # Total loss
                 loss = loss + behavior_loss

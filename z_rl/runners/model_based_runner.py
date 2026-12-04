@@ -5,9 +5,8 @@
 
 """Collect real transitions, fit dynamics, then optimize actor and critic in imagination.
 
-The environment owns the task contract: num_joints, context_dim, num_frames,
-max_episode_length, observations, add_noise, and evaluate. The wrapper stores flat
-pre-reset transitions in extras["model_based_transition"].
+The environment supplies the model-based task. The wrapper stores flat pre-reset
+transitions in extras["model_based_transition"].
 """
 
 from __future__ import annotations
@@ -20,7 +19,7 @@ from copy import deepcopy
 from tensordict import TensorDict
 
 from z_rl.env import VecEnv
-from z_rl.storage.sequence_replay import SequenceReplayBuffer
+from z_rl.storage.window_replay import WindowReplayBuffer
 from z_rl.utils import resolve_class
 from z_rl.utils.cuda_graph import (
     GraphedUpdate,
@@ -35,6 +34,30 @@ from z_rl.utils.onnx_export import export_to_onnx
 from z_rl.utils.opt import build_optimizer
 
 
+def _saved_updates(checkpoint: dict, model: str) -> int:
+    key = f"{model}_updates"
+    if key in checkpoint:
+        return checkpoint[key]
+
+    # Older checkpoints record Adam steps per parameter, including the Adam group in Muon/AdamW.
+    optimizer = checkpoint[f"{model}_optimizer_state_dict"]
+    groups = optimizer.get("optimizers", [optimizer])
+    states = [state for group in groups for state in group["state"].values()]
+    if not states:
+        return 0
+    steps = [int(state["step"]) for state in states if "step" in state]
+    if steps:
+        return max(steps)
+
+    # Pure Muon has no step field. Reconstruct from the saved schedule, not the new run's config.
+    cfg = checkpoint["cfg"]
+    wm = cfg["world_model_training"]
+    iterations = checkpoint["iter"]
+    if model == "world_model":
+        return iterations * wm["updates_per_iteration"] if wm["trainable"] else 0
+    return max(0, iterations - cfg["model_warmup_iterations"]) if wm["trainable"] else iterations
+
+
 class ModelBasedRunner:
     """Collect real transitions, fit a world model, then update the policy in imagination."""
 
@@ -45,8 +68,8 @@ class ModelBasedRunner:
         self.device = device
         self.current_learning_iteration = 0
         self.sim_steps = 0
-        self._collect_fraction = 0.0
-        self._unlogged_samples = 0
+        self.world_model_updates = 0
+        self.actor_updates = 0
         self.checkpoint_infos: dict = {}
 
         # Playing and exporting only need the actor.
@@ -54,7 +77,6 @@ class ModelBasedRunner:
         self.actor = self._build_model(obs, train_cfg["actor"], "actor", self.env.num_actions)
         self.training = log_dir is not None
         self.actor_ema = None
-        self._actor_ema_updates = 0
         self.logger = Logger(
             log_dir=log_dir,
             cfg=train_cfg,
@@ -68,7 +90,11 @@ class ModelBasedRunner:
 
         if not self.training:
             return
+        if torch.device(self.device).type != "cuda":
+            raise ValueError("ModelBasedRunner requires a CUDA training device")
+        # init training stack
         self._build_training_stack(obs)
+        # configure cuda graph capture
         self._configure_capture()
 
     def _build_model(self, obs: TensorDict, model_cfg: dict, role: str, output_dim: int) -> torch.nn.Module:
@@ -78,7 +104,7 @@ class ModelBasedRunner:
             model_kwargs.setdefault("obs_format", self.env.obs_format)
         init_weights = model_kwargs.pop("init_weights", None)
         if role == "actor" and model_kwargs.get("distribution_cfg") is not None:
-            raise ValueError("ModelBasedRunner requires a deterministic actor (distribution_cfg=None)")
+            raise ValueError("ModelBasedRunner requires a deterministic actor for now (distribution_cfg=None)")
         model = model_class(obs, self.cfg["obs_groups"], role, output_dim, **model_kwargs).to(self.device)
         if init_weights is not None:
             model.head.init_weights(init_weights)
@@ -92,36 +118,31 @@ class ModelBasedRunner:
         if int(os.environ.get("WORLD_SIZE", "1")) > 1:
             raise ValueError("ModelBasedRunner currently supports one training process")
 
-        # The critic also receives the task context.
-        self.task = self.env.unwrapped.model_based_task.to(self.device)
-        critic_obs = obs.set("context", self.env.unwrapped.model_based_context.to(self.device))
-        self.critic = self._build_model(critic_obs, self.cfg["critic"], "critic", 1)
+        # The critic also receives the world model sim context.
+        env = self.env.unwrapped
+        obs_with_wm_context_added = obs.set("wm_context", env.wm_context.to(self.device))
+        self.critic = self._build_model(obs_with_wm_context_added, self.cfg["critic"], "critic", 1)
+
+        self.task = env.task.to(self.device)
         self._build_world_model()
 
-        self.replay = SequenceReplayBuffer(self.cfg["replay_capacity_steps"], self.env.num_envs, self.device)
-        if self.replay.capacity < self.wm_cfg["unroll_length"]:
-            raise ValueError("Replay capacity must cover the world-model unroll length")
-        if self.cfg["collect_steps_per_iteration"] <= 0:
-            raise ValueError("collect_steps_per_iteration must be positive")
+        # build replay buffer
+        self.replay_buffer = WindowReplayBuffer(self.cfg["replay_buffer_steps"], self.env.num_envs, self.device)
+        if self.replay_buffer.capacity < self.wm_cfg["window_length"]:
+            raise ValueError("Replay capacity must cover the world-model window length")
+        collect_steps = self.cfg["collect_steps_per_iter"]
+        if not isinstance(collect_steps, int) or collect_steps <= 0:
+            raise ValueError("collect_steps_per_iter must be a positive integer")
 
+        # build algorithm
         algorithm_class, algorithm_cfg = resolve_class(self.cfg["algorithm"])
         self.alg = algorithm_class(
             self.actor,
             self.critic,
             self.world_model,
             self.task,
-            clip_actions=self.cfg.get("clip_actions"),
             **algorithm_cfg,
         )
-
-        # A specific flag overrides capture_updates. Frozen dynamics are never captured.
-        self.batch_wm_updates = self.wm_cfg.get("batch_updates", False)
-        capture_updates = self.cfg.get("capture_updates", False)
-        capture_world_model = self.cfg.get("capture_world_model_updates")
-        capture_policy = self.cfg.get("capture_policy_updates")
-        world_model_capture = capture_updates if capture_world_model is None else capture_world_model
-        self.capture_world_model_updates = self.wm_trainable and world_model_capture
-        self.capture_policy_updates = capture_updates if capture_policy is None else capture_policy
 
     def _build_world_model(self) -> None:
         """Build the dynamics model and the optimizer used to train or restore it."""
@@ -156,73 +177,45 @@ class ModelBasedRunner:
         self.world_model.train(self.wm_trainable)
 
     def _configure_capture(self) -> None:
-        """Wrap the selected updates so CUDA can replay them."""
-        capturing = self.capture_world_model_updates or self.capture_policy_updates
-        if capturing and torch.device(self.device).type != "cuda":
-            raise ValueError("capture_updates requires a CUDA training device")
-        if self.capture_policy_updates:
-            validate_capture = getattr(self.alg, "validate_capture", None)
-            if validate_capture is not None:
-                validate_capture()
-
-        # Optimizers must be capturable before a graph records them. The callbacks read the current objects,
-        # because loading a checkpoint can replace them.
+        """Capture policy updates and, when trained, world-model updates."""
         self._prepare_capture_optimizers()
-        if self.capture_world_model_updates:
-            update = self._update_world_models if self.batch_wm_updates else self._update_world_model
-            graphed = GraphedUpdate(
-                update,
+
+        def update_world_model(window: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+            """Take one world-model optimizer step."""
+            loss = self.world_model.loss(window)
+            self.wm_optimizer.zero_grad(set_to_none=True)
+            loss.backward()
+            clip_grad_norm(self.world_model.parameters(), 1.0)
+            self.wm_optimizer.step()
+            return {"world_model": loss.detach()}
+
+        self.world_model_graphed_update: GraphedUpdate | None = None
+        if self.wm_trainable:
+            self.world_model_graphed_update = GraphedUpdate(
+                update_world_model,
                 state=lambda: graph_state([self.world_model], [self.wm_optimizer]),
                 config=lambda: graph_config([self.world_model], [self.wm_optimizer]),
             )
-            if self.batch_wm_updates:
-                self._update_world_models = graphed
-            else:
-                self._update_world_model = graphed
-        if self.capture_policy_updates:
-            self._update_policy = GraphedUpdate(
-                self._update_policy,
-                state=lambda: graph_state(
-                    [self.actor, self.critic, self.world_model, self.task],
-                    [self.alg.actor_optimizer, self.alg.critic_optimizer],
-                ),
-                config=lambda: graph_config(
-                    [self.alg, self.actor, self.critic, self.world_model, self.task],
-                    [self.alg.actor_optimizer, self.alg.critic_optimizer],
-                ),
-            )
+        self.policy_graphed_update = GraphedUpdate(
+            self.alg.update,
+            state=lambda: graph_state(
+                [self.actor, self.critic, self.world_model, self.task],
+                [self.alg.actor_optimizer, self.alg.critic_optimizer],
+            ),
+            config=lambda: graph_config(
+                [self.alg, self.actor, self.critic, self.world_model, self.task],
+                [self.alg.actor_optimizer, self.alg.critic_optimizer],
+            ),
+        )
 
     def _prepare_capture_optimizers(self) -> None:
         """Make the active optimizers safe to record, before training and after loading."""
-        if self.capture_world_model_updates:
+        if self.wm_trainable:
             self.wm_optimizer = make_capturable(self.wm_optimizer)
-        if self.capture_policy_updates:
-            self.alg.actor_optimizer = make_capturable(self.alg.actor_optimizer)
-            self.alg.critic_optimizer = make_capturable(self.alg.critic_optimizer)
+        self.alg.actor_optimizer = make_capturable(self.alg.actor_optimizer)
+        self.alg.critic_optimizer = make_capturable(self.alg.critic_optimizer)
 
-    @torch.no_grad()
-    def collect(self, steps: int) -> None:
-        """Step the real environment and store its flat transitions."""
-        for _ in range(steps):
-            obs = self.env.get_observations().to(self.device)
-            obs = obs.set("context", self.env.unwrapped.model_based_context.to(self.device))
-            self.actor.update_normalization(obs)
-            self.critic.update_normalization(obs)
-
-            # Exploration noise stays outside the deterministic actor.
-            action = self.actor(obs)
-            action = action + torch.randn_like(action) * self.cfg["action_noise_std"]
-            _, reward, done, extras = self.env.step(action.to(self.env.device))
-
-            transition = {key: value.to(self.device) for key, value in extras["model_based_transition"].items()}
-            self.replay.add(transition)
-            if self.wm_trainable:
-                self.world_model.update_normalization(transition["state"], transition["action"], transition["context"])
-            self.logger.process_env_step(reward.to(self.device), done.to(self.device), extras)
-            self.sim_steps += self.env.num_envs
-            self._unlogged_samples += self.env.num_envs
-
-    def _schedule(self, iteration: int) -> float:
+    def _schedule_learning_rate(self, iteration: int) -> float:
         """Decay the world-model, actor, and critic learning rates together."""
         duration = self.cfg["lr_decay_iterations"]
         fraction = min(iteration / duration, 1.0) if duration else 0.0
@@ -239,6 +232,28 @@ class ModelBasedRunner:
         self.alg.learning_rate = self.cfg["algorithm"]["actor_learning_rate"] * factor
         return factor
 
+
+    @torch.no_grad()
+    def collect(self, steps: int) -> None:
+        """Step the real environment and store its flat transitions."""
+        for _ in range(steps):
+            obs = self.env.get_observations().to(self.device)
+            obs = obs.set("wm_context", self.env.unwrapped.wm_context.to(self.device))
+            self.actor.update_normalization(obs)
+            self.critic.update_normalization(obs)
+
+            # Exploration noise stays outside the deterministic actor.
+            action = self.actor(obs)
+            action = action + torch.randn_like(action) * self.cfg["action_noise_std"]
+            _, reward, done, extras = self.env.step(action.to(self.env.device))
+
+            transition = {key: value.to(self.device) for key, value in extras["model_based_transition"].items()}
+            self.replay_buffer.add(transition)
+            if self.wm_trainable:
+                self.world_model.update_normalization(transition["state"], transition["action"], transition["wm_context"])
+            self.logger.process_env_step(reward.to(self.device), done.to(self.device), extras)
+            self.sim_steps += self.env.num_envs
+
     def learn(self, num_learning_iterations: int, init_at_random_ep_len: bool = False) -> None:
         """Collect transitions, fit the world model, and update the actor and critic.
 
@@ -251,61 +266,67 @@ class ModelBasedRunner:
         self.critic.train()
 
         # Fill the replay buffer before the first dynamics update.
-        required = max(self.cfg["warmup_steps"], self.wm_cfg["unroll_length"])
-        start = time.perf_counter()
-        self.collect(max(required - self.replay.size, 0))
-        warmup_time = time.perf_counter() - start
+        warmup_steps = max(self.cfg["warmup_steps"], self.wm_cfg["window_length"])
+
+        self.collect(max(warmup_steps - self.replay_buffer.size, 0))
 
         start_iteration = self.current_learning_iteration
         total_iterations = start_iteration + num_learning_iterations
-        pending_collect = 0.0
-        pending_learn = 0.0
+
+        start = time.perf_counter()
         for iteration in range(start_iteration, total_iterations):
-            self._schedule(iteration)
+            self._schedule_learning_rate(iteration)
 
             # Collect real transitions. The first logged iteration includes replay warmup.
             start = time.perf_counter()
-            self._collect_fraction += self.cfg["collect_steps_per_iteration"]
-            steps = int(self._collect_fraction)
-            self._collect_fraction -= steps
-            self.collect(steps)
-            collect_time = time.perf_counter() - start + warmup_time
-            warmup_time = 0.0
 
-            # Fit the dynamics, then update the policy in imagination after the model warmup.
+            # 1. Collect real transitions from the environment
+            self.collect(self.cfg["collect_steps_per_iter"])
+            collect_time = time.perf_counter() - start
+
             start = time.perf_counter()
             metrics: dict = {}
-            if self.wm_trainable:
-                metrics.update(self._fit_world_model())
+
+            # 2. Fit the world model dynamics
+            if self.world_model_graphed_update is not None:
+                fields = getattr(self.world_model, "replay_fields", None)
+                for _ in range(self.wm_cfg["updates_per_iteration"]):
+                    window = self.replay_buffer.sample_windows(
+                        self.wm_cfg["batch_size"], self.wm_cfg["window_length"], fields=fields
+                    )
+                    metrics.update(self.world_model_graphed_update(window))
+                    self.world_model_updates += 1
+
+            # 3. Update the policy in imagination
             if iteration >= self.cfg["model_warmup_iterations"] or not self.wm_trainable:
-                start_state = self.replay.sample_starts(self.cfg["imagination_batch_size"])
-                metrics.update(self._update_policy(start_state))
+                # sample a start state
+                start_state = self.replay_buffer.sample_starts(self.cfg["imagination_batch_size"])
+                # rollout in imagination, update the policy and critic
+                metrics.update(self.policy_graphed_update(start_state))
+                self.actor_updates += 1
                 if self.actor_ema is not None:
-                    self._update_actor_ema()
+                    self.update_actor_ema()
             learn_time = time.perf_counter() - start
 
-            finished_iteration = iteration + 1
-            self.current_learning_iteration = finished_iteration
-            pending_collect += collect_time
-            pending_learn += learn_time
-            log_interval = self.cfg.get("log_interval", 1)
-            should_log = finished_iteration % log_interval == 0 or finished_iteration == total_iterations
-            if should_log:
-                self.logger.log(
-                    it=iteration,
-                    start_it=start_iteration,
-                    total_it=total_iterations,
-                    collect_time=pending_collect,
-                    learn_time=pending_learn,
-                    loss_dict=metrics,
-                    learning_rate=self.alg.learning_rate,
-                    collection_size=self._unlogged_samples,
-                )
-                self._unlogged_samples = 0
-                pending_collect = 0.0
-                pending_learn = 0.0
+            self.current_learning_iteration += 1
 
-            # Save a checkpoint.
+            self.logger.log(
+                it=iteration,
+                start_it=start_iteration,
+                total_it=total_iterations,
+                collect_time=collect_time,  # collect real transitions time
+                learn_time=learn_time,  # fit world model and update policy in imagination time
+                loss_dict=metrics,
+                learning_rate=self.alg.learning_rate,
+                collection_size=self.sim_steps - self.logger.tot_timesteps,
+                training_counters={
+                    "real_transitions": self.sim_steps,
+                    "world_model_updates": self.world_model_updates,
+                    "actor_updates": self.actor_updates,
+                },
+            )
+
+            # Save checkpoint
             if self.current_learning_iteration % self.cfg["save_interval"] == 0:
                 self.save(os.path.join(self.logger.log_dir, f"model_{self.current_learning_iteration}.pt"))
 
@@ -313,43 +334,14 @@ class ModelBasedRunner:
         self.save(os.path.join(self.logger.log_dir, f"model_{self.current_learning_iteration}.pt"))
         self.logger.stop_logging_writer()
 
-    def _fit_world_model(self) -> dict:
-        """Sample replay windows and take the configured number of dynamics steps."""
-        fields = getattr(self.world_model, "replay_fields", None)
-        batch_size = self.wm_cfg["batch_size"]
-        unroll_length = self.wm_cfg["unroll_length"]
-        updates = self.wm_cfg["updates_per_iteration"]
-        if self.batch_wm_updates:
-            windows = [self.replay.sample_windows(batch_size, unroll_length, fields=fields) for _ in range(updates)]
-            batches = {key: torch.stack([window[key] for window in windows]) for key in windows[0]}
-            return self._update_world_models(batches)
-
-        metrics = {}
-        for _ in range(updates):
-            window = self.replay.sample_windows(batch_size, unroll_length, fields=fields)
-            metrics.update(self._update_world_model(window))
-        return metrics
-
-    def _update_world_models(self, batches: dict[str, torch.Tensor]) -> dict:
-        """Step the world model once per stacked window. CUDA capture replays this whole loop."""
-        count = next(iter(batches.values())).shape[0]
-        for index in range(count):
-            window = {key: value[index] for key, value in batches.items()}
-            metrics = self._update_world_model(window)
-        return metrics
-
-    def _update_world_model(self, window: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Take one world-model optimizer step."""
-        loss = self.world_model.loss(window)
-        self.wm_optimizer.zero_grad(set_to_none=True)
-        loss.backward()
-        clip_grad_norm(self.world_model.parameters(), 1.0)
-        self.wm_optimizer.step()
-        return {"world_model": loss.detach()}
-
-    def _update_policy(self, start: dict) -> dict:
-        """Update the actor and critic from one batch of imagined rollouts."""
-        return self.alg.update(start)
+    @torch.no_grad()
+    def update_actor_ema(self) -> None:
+        """Average actor parameters and copy the live buffers."""
+        averaged = list(self.actor_ema.parameters())
+        current = list(self.actor.parameters())
+        torch._foreach_lerp_(averaged, current, 1 - self.actor_ema_decay)
+        for averaged_buffer, live_buffer in zip(self.actor_ema.buffers(), self.actor.buffers()):
+            averaged_buffer.copy_(live_buffer)
 
     def save(self, path: str, infos: dict | None = None) -> None:
         """Save the models and training state, then publish the checkpoint."""
@@ -363,14 +355,14 @@ class ModelBasedRunner:
             "world_model_optimizer_state_dict": self.wm_optimizer.state_dict(),
             "iter": self.current_learning_iteration,
             "sim_steps": self.sim_steps,
-            "collect_fraction": self._collect_fraction,
+            "world_model_updates": self.world_model_updates,
+            "actor_updates": self.actor_updates,
             "cfg": self.cfg,
             "task_metadata": getattr(self.task, "metadata", {}),
             "infos": {**self.checkpoint_infos, **(infos or {})},
         }
         if self.actor_ema is not None:
             checkpoint["actor_training_state_dict"] = self.actor.state_dict()
-            checkpoint["actor_ema_updates"] = self._actor_ema_updates
         temporary = f"{path}.tmp"
         torch.save(checkpoint, temporary)
         os.replace(temporary, path)
@@ -392,9 +384,9 @@ class ModelBasedRunner:
             raise ValueError("Expected a ModelBasedRunner checkpoint")
         if self.training:
             self._check_task_metadata(checkpoint)
-            for update in (self._update_world_model, self._update_world_models, self._update_policy):
-                if isinstance(update, GraphedUpdate):
-                    update.invalidate()
+            for graph in (self.world_model_graphed_update, self.policy_graphed_update):
+                if graph is not None:
+                    graph.invalidate()
 
         # The saved actor is the exported policy. Training resumes the live weights when both are stored.
         if self.training:
@@ -405,18 +397,18 @@ class ModelBasedRunner:
         if self.training:
             if self.actor_ema is not None:
                 self.actor_ema.load_state_dict(checkpoint["actor_state_dict"], strict=strict)
-                self._actor_ema_updates = checkpoint.get("actor_ema_updates", 1)
             self.critic.load_state_dict(checkpoint["critic_state_dict"], strict=strict)
             self.world_model.load_state_dict(checkpoint["world_model_state_dict"], strict=strict)
             self.alg.actor_optimizer.load_state_dict(checkpoint["actor_optimizer_state_dict"])
             self.alg.critic_optimizer.load_state_dict(checkpoint["critic_optimizer_state_dict"])
             self.wm_optimizer.load_state_dict(checkpoint["world_model_optimizer_state_dict"])
+            self.world_model_updates = _saved_updates(checkpoint, "world_model")
+            self.actor_updates = _saved_updates(checkpoint, "actor")
             self._prepare_capture_optimizers()
 
         self.current_learning_iteration = checkpoint["iter"]
         self.sim_steps = checkpoint.get("sim_steps", 0)
         self.logger.tot_timesteps = self.sim_steps
-        self._collect_fraction = checkpoint.get("collect_fraction", 0.0)
         self.checkpoint_infos = checkpoint.get("infos") or {}
         return self.checkpoint_infos
 
@@ -434,27 +426,6 @@ class ModelBasedRunner:
     def get_inference_policy(self, device: str | None = None) -> torch.nn.Module:
         """Return the exported policy on the requested device."""
         return self._inference_actor().eval().to(device or self.device)
-
-    @torch.no_grad()
-    def _update_actor_ema(self) -> None:
-        """Move the exported actor toward the live actor."""
-        if self._actor_ema_updates == 0:
-            # Include the normalization statistics gathered while the world model was warming up.
-            self.actor_ema.load_state_dict(self.actor.state_dict())
-            self._actor_ema_updates = 1
-            return
-
-        averaged = list(self.actor_ema.parameters())
-        current = list(self.actor.parameters())
-        for averaged_buffer, live_buffer in zip(self.actor_ema.buffers(), self.actor.buffers()):
-            if averaged_buffer.is_floating_point():
-                averaged.append(averaged_buffer)
-                current.append(live_buffer)
-            else:
-                # Normalization sample counts are integers and are copied rather than averaged.
-                averaged_buffer.copy_(live_buffer)
-        torch._foreach_lerp_(averaged, current, 1 - self.actor_ema_decay)
-        self._actor_ema_updates += 1
 
     def add_git_repo_to_log(self, repo_file_path: str) -> None:
         """Register a repository path whose git status should be logged."""

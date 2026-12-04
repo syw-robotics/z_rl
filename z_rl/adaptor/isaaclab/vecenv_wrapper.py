@@ -50,12 +50,12 @@ class ZRlVecEnvWrapper(VecEnv):
             clip_actions: The clipping value for actions. If ``None``, then no clipping is done.
 
         Raises:
-            ValueError: When the environment is not an instance of :class:`ManagerBasedRLEnv`.
+            ValueError: When the environment does not provide Isaac Lab observation manager metadata.
         """
 
         # check that input is valid
-        if not isinstance(env.unwrapped, ManagerBasedRLEnv):
-            raise ValueError(f"The environment must be inherited from ManagerBasedRLEnv. Environment type: {type(env)}")
+        if not hasattr(env.unwrapped, "observation_manager"):
+            raise ValueError(f"Z-RL needs an Isaac Lab observation manager, got {type(env.unwrapped).__name__}.")
 
         # initialize the wrapper
         self.env = env

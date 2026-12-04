@@ -11,7 +11,7 @@ Modular RL framework built on rsl_rl for IsaacLab robot training. Composability 
 
 - `LatentSpec` (`z_rl/models/composition/specs.py:8`) — replaces obs→latent adapter in `MLPModel`. Implement `build(model) -> nn.Module`, `get_latent_dim(model) -> int`. Built-in: `CNNLatentSpec`.
 - `HeadSpec` (`z_rl/models/composition/specs.py:36`) — replaces output head. Implement `build(model, input_dim, output_dim, activation) -> nn.Module`. Built-in: `SimBaHeadSpec`.
-- `PPOLossSpec` (`z_rl/algorithms/composition/specs.py:10`) — injects extra loss into PPO. Implement `compute(algo, minibatch) -> (opt_losses, non_opt_losses)`. Fields named `<key>_coef` auto-copy onto algo. Built-ins: `EncoderEstimationLossSpec`, `MoERoutingLossSpec`.
+- `PPOLossSpec` (`z_rl/algorithms/composition/specs.py:10`) — injects extra loss into PPO. Implement `compute(algo, minibatch) -> (opt_losses, non_opt_losses)`. Fields named `<key>_coef` auto-copy onto algo. Built-in: `MoERoutingLossSpec`.
 
 ## Composition Entry Points
 

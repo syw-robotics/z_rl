@@ -28,8 +28,6 @@ class OnPolicyRunner:
     alg: OnPolicyAlgo
     """The actor-critic algorithm."""
 
-    _log_policy_diagnostics = True
-
     def __init__(self, env: VecEnv, train_cfg: dict, log_dir: str | None = None, device: str = "cpu") -> None:
         """Construct the runner, algorithm, and logging stack."""
         self.env = env

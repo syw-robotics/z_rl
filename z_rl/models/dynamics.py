@@ -56,8 +56,8 @@ class LocalResidualDynamics(nn.Module):
         width = 10 + 2 * num_joints + action_dim + context_dim
         self.input_norm = EmpiricalNormalization(width)
         # Keep all dynamics weight matrices eligible for Muon, including the input and output layers.
-        self.net = MLP(width, 12 + 2 * num_joints, hidden_dims, activation, layer_norm=layer_norm)
-        output = [layer for layer in self.net.modules() if isinstance(layer, nn.Linear)][-1]
+        self.dynamics_net = MLP(width, 12 + 2 * num_joints, hidden_dims, activation, layer_norm=layer_norm)
+        output = [layer for layer in self.dynamics_net.modules() if isinstance(layer, nn.Linear)][-1]
         nn.init.zeros_(output.weight)
         nn.init.zeros_(output.bias)
         scales = [0.25] * 3 + [0.5] * 3 + [1.0] * 3 + [3.14] * 3 + [0.5] * num_joints + [5.0] * num_joints
@@ -81,7 +81,7 @@ class LocalResidualDynamics(nn.Module):
             -1,
         )
 
-    replay_fields = ("state", "next_state", "action", "context")
+    replay_fields = ("state", "next_state", "action", "wm_context")
 
     def inputs(self, state, action, context):
         return torch.cat((self.features(state), action, context), -1)
@@ -95,7 +95,7 @@ class LocalResidualDynamics(nn.Module):
         x = self.inputs(state, action, context)
         if self.input_normalization:
             x = self.input_norm(x)
-        delta = self.net(x).float()
+        delta = self.dynamics_net(x).float()
         dp, dr, dv, dw, dq = delta.split((3, 3, 3, 3, 2 * self.num_joints), -1)
         rotation = state[..., 3:7]
         next_rotation = quat_mul(rotation, rotvec_to_quat(dr))
@@ -133,7 +133,7 @@ class LocalResidualDynamics(nn.Module):
         state = window["state"][:, 0]
         errors = []
         for t in range(window["action"].shape[1]):
-            state = self.step(state, window["action"][:, t], window["context"][:, t])
+            state = self.step(state, window["action"][:, t], window["wm_context"][:, t])
             errors.append(self.state_error(state, window["next_state"][:, t]).square().mean(-1))
         errors = torch.stack(errors, 1)
         return (errors * window["mask"]).sum() / window["mask"].sum().clamp_min(1)

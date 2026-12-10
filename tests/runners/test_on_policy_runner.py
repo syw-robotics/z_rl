@@ -258,6 +258,24 @@ class TestSaveLoad:
             runner.load(f.name)
             assert runner.current_learning_iteration == saved_iter
 
+    def test_entropy_decay_resumes_from_checkpoint_iteration(self) -> None:
+        cfg = _make_train_cfg()
+        cfg["algorithm"]["entropy_coef_decay"] = dict(start_iter=2, interval=2, factor=0.5, end_coef=0.0015)
+        runner = OnPolicyRunner(DummyEnv(), copy.deepcopy(cfg))
+        runner.learn(num_learning_iterations=5)
+        assert runner.alg.entropy_coef == 0.0025
+
+        with tempfile.NamedTemporaryFile(suffix=".pt") as f:
+            runner.save(f.name)
+            checkpoint = torch.load(f.name, weights_only=False)
+            assert checkpoint["iter"] == 4
+            assert "ppo_update_iteration" not in checkpoint
+            resumed = OnPolicyRunner(DummyEnv(), cfg)
+            resumed.load(f.name)
+
+        resumed.learn(num_learning_iterations=1)
+        assert resumed.alg.entropy_coef == 0.0025
+
     def test_load_restores_normalization_stats(self) -> None:
         """Running-mean stats should be identical after save and load."""
         cfg = _make_train_cfg("mlp")

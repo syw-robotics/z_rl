@@ -351,7 +351,15 @@ class ZRlPpoAlgorithmCfg:
     """The lambda parameter for Generalized Advantage Estimation (GAE)."""
 
     entropy_coef: float = MISSING
-    """The coefficient for the entropy loss."""
+    """The initial coefficient for the entropy loss."""
+
+    entropy_coef_decay: dict | None = None
+    """Optional multiplicative decay with ``start_iter``, ``interval``, ``factor``, and ``end_coef``.
+
+    Apply the first decay at the zero-based PPO update ``start_iter`` and repeat every ``interval``
+    updates. Each decay multiplies the coefficient by ``factor`` and clamps it to at least ``end_coef``.
+    When resuming training, the update count starts at the checkpoint's ``iter``.
+    """
 
     desired_kl: float = MISSING
     """The desired KL divergence."""

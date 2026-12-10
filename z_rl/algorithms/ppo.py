@@ -71,6 +71,7 @@ class PPO:
         # Distributed training parameters
         multi_gpu_cfg: dict | None = None,
         grad_reduce_bucket_mb: float = 25,
+        entropy_coef_decay: dict | None = None,
     ) -> None:
         """Initialize the algorithm with models, storage, and optimization settings."""
         recurrent = actor.is_recurrent or critic.is_recurrent
@@ -140,6 +141,20 @@ class PPO:
         self.num_mini_batches = num_mini_batches
         self.value_loss_coef = value_loss_coef
         self.entropy_coef = entropy_coef
+        self._initial_entropy_coef = entropy_coef
+        self._entropy_coef_decay = None
+        if entropy_coef_decay is not None:
+            start_iter = entropy_coef_decay["start_iter"]
+            interval = entropy_coef_decay["interval"]
+            if not isinstance(start_iter, int) or start_iter < 0:
+                raise ValueError("entropy_coef_decay.start_iter must be a non-negative integer.")
+            if not isinstance(interval, int) or interval < 1:
+                raise ValueError("entropy_coef_decay.interval must be a positive integer.")
+            if not 0.0 <= entropy_coef_decay["factor"] < 1.0:
+                raise ValueError("entropy_coef_decay.factor must be in [0, 1).")
+            if not 0.0 <= entropy_coef_decay["end_coef"] <= entropy_coef:
+                raise ValueError("entropy_coef_decay.end_coef must be between 0 and entropy_coef.")
+            self._entropy_coef_decay = entropy_coef_decay.copy()
         self.gamma = gamma
         self.lam = lam
         self.max_grad_norm = max_grad_norm
@@ -217,6 +232,11 @@ class PPO:
 
     def update(self) -> dict[str, float]:
         """Run optimization epochs over stored batches and return mean losses."""
+        decay = self._entropy_coef_decay
+        if decay is not None:
+            num_decays = max(0, (self._update_iteration - decay["start_iter"]) // decay["interval"] + 1)
+            self.entropy_coef = max(decay["end_coef"], self._initial_entropy_coef * decay["factor"] ** num_decays)
+
         mean_losses = defaultdict(float)
         mirror_loss_metric = None
         log_mirror_loss = self._mirror_loss_log_interval is not None and (
@@ -436,7 +456,10 @@ class PPO:
         if load_cfg.get("optimizer"):
             self.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
             self.learning_rate = self.optimizer.param_groups[0]["lr"]
-        return load_cfg.get("iteration", False)
+        load_iteration = load_cfg.get("iteration", False)
+        if load_iteration and self._entropy_coef_decay is not None and "iter" in loaded_dict:
+            self._update_iteration = loaded_dict["iter"]
+        return load_iteration
 
     def get_policy(self) -> MLPModel:
         """Get the policy model."""

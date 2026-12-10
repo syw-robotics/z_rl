@@ -119,6 +119,22 @@ def _prepare_metric_only_update(ppo: PPO, obs: TensorDict) -> _StaticBatchStorag
     return storage
 
 
+def test_entropy_coef_decay_weights_minibatches() -> None:
+    decay = dict(start_iter=1, interval=2, factor=0.5, end_coef=0.0015)
+    ppo, obs = _build_ppo(entropy_coef_decay=decay)
+    weights = []
+    _prepare_metric_only_update(ppo, obs)
+    ppo.compute_loss = lambda minibatch: ({"entropy": torch.tensor(1.0)}, {})
+    ppo.gradient_step = lambda loss: weights.append(loss.item())
+
+    expected = [0.01, 0.005, 0.005, 0.0025, 0.0025, 0.0015, 0.0015]
+    for _ in expected:
+        ppo.update()
+
+    num_batches = ppo.num_learning_epochs * ppo.num_mini_batches
+    assert weights == pytest.approx([coef for coef in expected for _ in range(num_batches)])
+
+
 def test_symmetry_augmentation_is_the_authoritative_rollout_switch() -> None:
     ppo, _ = _build_ppo(
         symmetry_augmentation=True,

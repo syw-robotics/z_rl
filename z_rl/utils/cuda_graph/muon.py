@@ -20,4 +20,8 @@ class TensorLRMuon(torch.optim.Muon):
                 update = _zeropower_via_newtonschulz(update, group["ns_coefficients"], group["ns_steps"], group["eps"])
                 lr = _adjust_lr(group["lr"], group["adjust_lr_fn"], param.shape)
                 param.mul_(1 - group["lr"] * group["weight_decay"])
-                param.add_(-lr * update.to(param.dtype))
+                if isinstance(lr, torch.Tensor) and lr.dtype == torch.float64:
+                    # Match the fused multiply-add of native Muon with a scalar alpha.
+                    param.addcmul_(update.to(param.dtype), -lr.to(param.dtype))
+                else:
+                    param.add_(-lr * update.to(param.dtype))

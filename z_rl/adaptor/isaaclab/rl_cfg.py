@@ -395,6 +395,15 @@ class ZRlPpoAlgorithmCfg:
     share_cnn_encoders: bool = False
     """Deprecated. Actor and critic each build their own CNN encoder. Must stay False."""
 
+    use_cuda_graph: bool = False
+    """Capture standard feedforward PPO updates on a single CUDA device."""
+
+    use_fused_ppo_loss: bool = True
+    """Fuse the actor and critic forward passes with the PPO loss on eligible BF16 CUDA graphs.
+
+    Set to False to skip compilation and retain the original floating-point reduction order.
+    """
+
     use_mixed_precision: bool = False
     """Whether to run the forward pass and loss computation in bfloat16 autocast. Defaults to False.
 
@@ -596,7 +605,8 @@ class ZRlOnPolicyRunnerCfg(ZRlBaseRunnerCfg):
     torch_compile_mode: str | None = None
     """Optional torch.compile mode for the actor and critic networks.
 
-    ``None`` (default) disables compilation. On long runs with stable batch shapes, ``"default"``
+    ``None`` (default) leaves the models uncompiled. It does not disable ``use_fused_ppo_loss``.
+    On long runs with stable batch shapes, ``"default"``
     may reduce iteration time after warm-up. ``"max-autotune-no-cudagraphs"`` spends additional startup
     time benchmarking kernels. The CUDA-graph modes (``"reduce-overhead"`` and
     ``"max-autotune"``) are not compatible with the multi-model PPO forward pattern.

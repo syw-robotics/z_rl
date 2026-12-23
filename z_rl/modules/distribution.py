@@ -138,6 +138,8 @@ class GaussianDistribution(Distribution):
     "scalar" space (directly) or "log" space.
     """
 
+    capturable = False
+
     def __init__(
         self,
         output_dim: int,
@@ -189,6 +191,10 @@ class GaussianDistribution(Distribution):
 
     def sample(self) -> torch.Tensor:
         """Sample from the Gaussian distribution."""
+        if self.capturable:
+            # torch.normal checks the scale on the host, which breaks CUDA capture.
+            with torch.no_grad():
+                return self._distribution.rsample()  # type: ignore
         return self._distribution.sample()  # type: ignore
 
     def deterministic_output(self, head_output: torch.Tensor) -> torch.Tensor:

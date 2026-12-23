@@ -3,9 +3,9 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Environment definition."""
+"""Environment interfaces for RL and model-based training."""
 
-from .model_env import ModelEnv, ModelEnvTask
+from .model_env import ModelEnvTask
 from .vec_env import VecEnv
 
-__all__ = ["ModelEnv", "ModelEnvTask", "VecEnv"]
+__all__ = ["ModelEnvTask", "VecEnv"]

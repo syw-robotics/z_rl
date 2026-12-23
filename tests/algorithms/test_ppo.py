@@ -85,11 +85,12 @@ def _make_critic(obs: TensorDict, obs_groups: dict, **kwargs: object) -> MLPMode
 
 def _build_ppo(**overrides: object) -> tuple[PPO, TensorDict]:
     """Build a PPO instance with small networks for testing."""
-    obs = make_obs(NUM_ENVS, OBS_DIM)
+    device = str(overrides.get("device", "cpu"))
+    obs = make_obs(NUM_ENVS, OBS_DIM, device)
     obs_groups = {"actor": ["policy"], "critic": ["policy"]}
     actor = _make_actor(obs, obs_groups, NUM_ACTIONS)
     critic = _make_critic(obs, obs_groups)
-    storage = RolloutStorage("rl", NUM_ENVS, NUM_STEPS, obs, [NUM_ACTIONS])
+    storage = RolloutStorage("rl", NUM_ENVS, NUM_STEPS, obs, [NUM_ACTIONS], device=device)
 
     defaults = dict(
         num_learning_epochs=2,
@@ -632,6 +633,83 @@ class TestMixedPrecision:
         assert all(torch.isfinite(torch.as_tensor(v)) for v in loss_dict.values())
         after = list(ppo.actor.parameters())
         assert any(not torch.equal(b, a) for b, a in zip(before, after)), "actor params should change"
+
+
+def test_ppo_graph_requires_cuda() -> None:
+    """Requesting capture must not silently fall back on CPU."""
+    with pytest.raises(ValueError, match="single CUDA device"):
+        _build_ppo(use_cuda_graph=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize("optimizer", ["adam", "muon_adamw"])
+@pytest.mark.parametrize("mixed_precision,fused", [(False, False), (True, False), (True, True)])
+def test_ppo_graph_replay_and_resume(optimizer: str, mixed_precision: bool, fused: bool) -> None:
+    """Compare replay with native Muon or an uncaptured update using the same kernels."""
+    if optimizer == "muon_adamw" and not hasattr(torch.optim, "Muon"):
+        pytest.skip("PyTorch Muon required")
+
+    class DuplicateEnv(_PassthroughSymmetryEnv):
+        def augment_symmetry(
+            self, obs: TensorDict | None = None, actions: torch.Tensor | None = None
+        ) -> tuple[TensorDict | None, torch.Tensor | None]:
+            return (
+                torch.cat([obs, obs]) if obs is not None else None,
+                torch.cat([actions, actions]) if actions is not None else None,
+            )
+
+    torch.manual_seed(43)
+    options = dict(
+        device="cuda",
+        optimizer=optimizer,
+        schedule="adaptive",
+        use_mixed_precision=mixed_precision,
+        use_cuda_graph=True,
+        symmetry_augmentation=True,
+        symmetry_cfg=dict(env=DuplicateEnv(), log_mirror_loss=True, mirror_loss_log_interval=6),
+    )
+    if mixed_precision and not fused:
+        options["use_fused_ppo_loss"] = False
+    captured, _ = _build_ppo(**options)
+    assert captured._update_graph.use_fused_ppo_loss is fused
+    options["use_cuda_graph"] = optimizer == "adam" or fused
+    eager, _ = _build_ppo(**options)
+    eager.load(copy.deepcopy(captured.save()), None, True)
+    for iteration in range(8):
+        if eager._update_graph is not None:
+            eager._update_graph.invalidate()  # Run the warmup path without capturing.
+        rng = torch.cuda.get_rng_state()
+        losses = []
+        for alg in (eager, captured):
+            torch.cuda.set_rng_state(rng)
+            with torch.inference_mode():
+                for _ in range(NUM_STEPS):
+                    obs = make_obs(NUM_ENVS, OBS_DIM, "cuda")
+                    alg.act(obs)
+                    alg.process_env_step(
+                        obs, torch.randn(NUM_ENVS, device="cuda"), torch.zeros(NUM_ENVS, device="cuda"), {}
+                    )
+                alg.compute_returns(obs)
+            losses.append(alg.update())
+            if alg is eager:
+                expected_rng = torch.cuda.get_rng_state()
+        assert torch.equal(torch.cuda.get_rng_state(), expected_rng)
+        assert ("mirror_loss_detach" in losses[1]) == (iteration % 6 == 0)
+        assert captured.learning_rate == eager.learning_rate
+        torch.testing.assert_close(captured.actor.output_std, eager.actor.output_std, rtol=0, atol=0)
+        torch.testing.assert_close(losses[1], losses[0], rtol=0, atol=0)
+        for a, b in ((captured.actor, eager.actor), (captured.critic, eager.critic)):
+            torch.testing.assert_close(a.state_dict(), b.state_dict(), rtol=0, atol=0)
+    assert captured._update_graph.graph is not None
+    saved = copy.deepcopy(captured.save())
+    captured.load(saved, None, True)
+    assert captured._update_graph.graph is None
+    assert all(group["lr"].is_cuda for group in captured.optimizer.param_groups)
+    plain, _ = _build_ppo(device="cuda", optimizer=optimizer, schedule="adaptive")
+    plain.load(saved, None, True)
+    assert all(isinstance(group["lr"], float) for group in plain.optimizer.param_groups)
+    plain.storage = captured.storage
+    assert torch.isfinite(plain.update()["kl"])
 
 
 class TestLoadRestoresLearningRate:

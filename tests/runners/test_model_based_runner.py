@@ -3,6 +3,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from tensordict import TensorDict
+from z_rl.env import ModelEnvTask
 from z_rl.runners.model_based_runner import ModelBasedRunner
 
 
@@ -27,22 +28,27 @@ class Env:
         return TensorDict(dict(policy=torch.ones(4, 3)), batch_size=[4])
 
 
-class ToyTask(torch.nn.Module):
+class ToyTask(ModelEnvTask):
     num_joints, context_dim, num_frames, max_episode_length = 2, 1, 20, 5
     metadata = dict(control_dt=0.02, state="toy")
 
     def observations(self, state, previous_action, context, frame):
-        return TensorDict(dict(policy=state[:, 13:15], critic=state[:, 13:15]), batch_size=state.shape[:1])
+        return TensorDict(dict(policy=state[..., 13:15], critic=state[..., 13:15]), batch_size=state.shape[:-1])
 
-    def add_noise(self, obs):
-        return obs
+    def prepare_rollout(self, start, commands):
+        return self.observations(start["state"], start["previous_action"], start["wm_context"], commands[0]), commands
 
-    def evaluate(self, state, frame, action, previous_action, context, anchor_state):
-        return (
-            self.observations(state, action, context, frame),
-            -(state[:, 13:15] - 0.2).square().sum(-1),
-            torch.zeros_like(frame, dtype=state.dtype),
-        )
+    def dynamics_action(self, action, goal):
+        return action
+
+    def next_policy_observations(self, obs, state, action, wm_context, goal, policy_goal):
+        return self.observations(state, action, wm_context, goal)
+
+    def evaluate_rollout(self, states, anchors, actions, wm_context, commands, policy_goals):
+        obs = self.observations(states, actions, wm_context, commands).set("wm_context", wm_context)
+        rewards = -(states[1:, :, 13:15] - 0.2).square().sum(-1)
+        dones = torch.zeros_like(commands[:-1], dtype=states.dtype)
+        return obs, rewards, dones
 
 
 class TrainingEnv(Env):
@@ -138,15 +144,10 @@ def test_training_resume_preserves_optimizer_cadence_and_frozen_pretrained_norm(
     resumed.learn(1)
     assert (resumed.sim_steps, resumed.world_model_updates, resumed.actor_updates) == (48, 9, 2)
     assert (tmp_path / "resumed/model_3.pt").is_file()
-    legacy = torch.load(checkpoint, weights_only=False)
-    assert (legacy.pop("world_model_updates"), legacy.pop("actor_updates")) == (6, 1)
-    legacy_path = tmp_path / "legacy.pt"
-    torch.save(legacy, legacy_path)
-    resumed.load(legacy_path)
-    assert (resumed.sim_steps, resumed.world_model_updates, resumed.actor_updates) == (28, 6, 1)
     cfg["world_model_training"].update(trainable=False, checkpoint=str(checkpoint))
     frozen = ModelBasedRunner(TrainingEnv(), cfg, str(tmp_path / "frozen"), device="cuda")
     assert frozen.world_model_graphed_update is None
+    assert frozen.wm_optimizer is None
     before = {k: v.clone() for k, v in frozen.world_model.state_dict().items()}
     frozen.learn(1)
     assert (frozen.sim_steps, frozen.world_model_updates, frozen.actor_updates) == (20, 0, 1)
@@ -211,7 +212,7 @@ def test_ema_checkpoint_exports_average_and_resumes_live_weights(tmp_path):
         for avg, live in zip(runner.actor_ema.buffers(), runner.actor.buffers()):
             avg.zero_()
             live.fill_(4)
-    runner._update_actor_ema()
+    runner.update_actor_ema()
     for value in runner.actor_ema.parameters():
         torch.testing.assert_close(value, torch.ones_like(value))
     for avg, live in zip(runner.actor_ema.buffers(), runner.actor.buffers()):
@@ -248,8 +249,8 @@ def test_first_ema_update_copies_normalization_after_warmup(tmp_path):
     runner = ModelBasedRunner(TrainingEnv(), cfg, str(tmp_path / "train"), device="cuda")
     for avg, live in zip(runner.actor_ema.parameters(), runner.actor.parameters()):
         torch.testing.assert_close(avg, live)
-    runner.collect(4)
-    runner._update_actor_ema()
+    runner.collect(4, runner.env.get_observations().to(runner.device))
+    runner.update_actor_ema()
     for avg, live in zip(runner.actor_ema.buffers(), runner.actor.buffers()):
         torch.testing.assert_close(avg, live)
 
@@ -282,6 +283,7 @@ def test_resume_legacy_muon_checkpoint_with_named_optimizer(tmp_path):
     cfg["world_model_training"]["trainable"] = False
     cfg["resume"] = True
     frozen = ModelBasedRunner(TrainingEnv(), cfg, str(tmp_path / "frozen"), device="cuda")
+    assert frozen.wm_optimizer is None
     frozen.load(tmp_path / "train/model_2.pt")
     assert all(not param.requires_grad for param in frozen.world_model.parameters())
 
@@ -292,8 +294,46 @@ def test_training_requires_cuda(tmp_path):
 
 
 @requires_cuda
+def test_collect_reuses_step_observations_across_steps(tmp_path):
+    class CountingEnv(TrainingEnv):
+        def __init__(self):
+            super().__init__()
+            self.obs_calls = 0
+            self.in_step = False
+
+        def get_observations(self):
+            if not self.in_step:
+                self.obs_calls += 1
+            return super().get_observations()
+
+        def step(self, action):
+            self.in_step = True
+            try:
+                return super().step(action)
+            finally:
+                self.in_step = False
+
+    env = CountingEnv()
+    runner = ModelBasedRunner(env, training_cfg(), str(tmp_path), device="cuda")
+    env.obs_calls = 0
+    obs = env.get_observations().to(runner.device)
+    obs = runner.collect(3, obs)
+    assert env.obs_calls == 1
+    runner.collect(3, obs)
+    assert env.obs_calls == 1
+
+
+@requires_cuda
+def test_load_rejects_unsupported_load_cfg(tmp_path):
+    runner = ModelBasedRunner(TrainingEnv(), training_cfg(), str(tmp_path), device="cuda")
+    with pytest.raises(NotImplementedError, match="load_cfg"):
+        runner.load(str(tmp_path / "unused.pt"), load_cfg={"actor": True})
+
+
+@requires_cuda
 def test_training_recaptures_world_model_and_policy_after_checkpoint_load(tmp_path):
-    runner = ModelBasedRunner(TrainingEnv(), training_cfg(), str(tmp_path / "train"), device="cuda")
+    cfg = training_cfg()
+    runner = ModelBasedRunner(TrainingEnv(), cfg, str(tmp_path / "train"), device="cuda")
     runner.learn(5)
     graphs = runner.world_model_graphed_update, runner.policy_graphed_update
     assert all(update.graph is not None for update in graphs)
@@ -303,3 +343,40 @@ def test_training_recaptures_world_model_and_policy_after_checkpoint_load(tmp_pa
     runner.learn(5)
     assert all(update.graph is not None for update in graphs)
     assert (tmp_path / "train/model_10.pt").is_file()
+
+
+@requires_cuda
+def test_learning_rate_schedule_cosine_and_min_factor(tmp_path):
+    cfg = {**training_cfg(), "lr_decay_iterations": 10, "lr_min_factor": 0.1}
+    runner = ModelBasedRunner(TrainingEnv(), cfg, str(tmp_path / "cosine"), device="cuda")
+    assert runner._schedule_learning_rate(0) == pytest.approx(1.0)
+    assert runner._schedule_learning_rate(5) == pytest.approx(0.55)
+    assert runner._schedule_learning_rate(10) == pytest.approx(0.1)
+    assert runner._schedule_learning_rate(20) == pytest.approx(0.1)
+    assert runner.alg.learning_rate == pytest.approx(cfg["algorithm"]["actor_learning_rate"] * 0.1)
+    for optimizer, base_lr in (
+        (runner.wm_optimizer, cfg["world_model_training"]["learning_rate"]),
+        (runner.alg.actor_optimizer, cfg["algorithm"]["actor_learning_rate"]),
+        (runner.alg.critic_optimizer, cfg["algorithm"]["critic_learning_rate"]),
+    ):
+        assert optimizer.param_groups[0]["lr"].item() == pytest.approx(base_lr * 0.1)
+
+    zero_cfg = {**training_cfg(), "lr_decay_iterations": 0, "lr_min_factor": 0.1}
+    zero_runner = ModelBasedRunner(TrainingEnv(), zero_cfg, str(tmp_path / "zero"), device="cuda")
+    assert zero_runner._schedule_learning_rate(10) == pytest.approx(1.0)
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    ("overrides", "match"),
+    [
+        ({"lr_decay_iterations": -1}, "lr_decay_iterations"),
+        ({"lr_min_factor": -0.1}, "lr_min_factor"),
+        ({"lr_min_factor": 1.5}, "lr_min_factor"),
+    ],
+)
+def test_learning_rate_schedule_validation(tmp_path, overrides, match):
+    cfg = {**training_cfg(), **overrides}
+    with pytest.raises(ValueError, match=match):
+        ModelBasedRunner(TrainingEnv(), cfg, str(tmp_path / "invalid"), device="cuda")
+

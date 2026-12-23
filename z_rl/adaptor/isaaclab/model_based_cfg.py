@@ -24,7 +24,7 @@ class ZRlShacAlgorithmCfg:
     critic_minibatches: int = 4
     max_grad_norm: float = 1.0
     max_grad_value: float = 0.1
-    use_mixed_precision: bool = False
+    use_mixed_precision: bool = True
     """Use BF16 autocast in imagined rollouts and critic forwards, with FP32 returns and losses."""
 
 
@@ -64,6 +64,7 @@ class ZRlModelBasedRunnerCfg(ZRlBaseRunnerCfg):
     warmup_steps: int = 64
     model_warmup_iterations: int = 500
     actor_ema_decay: float = 0.0
-    lr_decay_iterations: int = 250_000
+    lr_decay_iterations: int = 250_000  # iter num that the learning rate cosine-decays from 1.0 to `lr_min_factor`
+    lr_min_factor: float = 0.03  # final learning-rate multiplier at the end of cosine decay, in [0.0, 1.0]
     # Base runner compatibility; actual samples are counted from collection.
     num_steps_per_env: int = 1

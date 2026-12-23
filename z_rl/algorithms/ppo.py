@@ -18,6 +18,7 @@ from z_rl.env import VecEnv
 from z_rl.extensions import Symmetry, resolve_symmetry_config
 from z_rl.models import MLPModel
 from z_rl.models.construction import build_model, init_cnn_weights, init_head_weights
+from z_rl.modules import GaussianDistribution
 from z_rl.storage import RolloutStorage
 from z_rl.utils import (
     compile_model,
@@ -27,6 +28,8 @@ from z_rl.utils import (
 )
 from z_rl.utils.checkpoint import model_checkpoint_entries
 from z_rl.utils.opt import build_optimizer
+
+from .ppo_graph import PPOGraph
 
 
 class PPO:
@@ -72,9 +75,16 @@ class PPO:
         multi_gpu_cfg: dict | None = None,
         grad_reduce_bucket_mb: float = 25,
         entropy_coef_decay: dict | None = None,
+        use_cuda_graph: bool = False,
+        use_fused_ppo_loss: bool = True,
     ) -> None:
         """Initialize the algorithm with models, storage, and optimization settings."""
         recurrent = actor.is_recurrent or critic.is_recurrent
+        if use_cuda_graph:
+            if torch.device(device).type != "cuda" or multi_gpu_cfg is not None:
+                raise ValueError("PPO CUDA graphs require a single CUDA device.")
+            if type(self) is not PPO or recurrent or type(actor.distribution) is not GaussianDistribution:
+                raise ValueError("PPO CUDA graphs require standard feedforward PPO with GaussianDistribution.")
         partition_size = storage.num_envs if recurrent else storage.num_envs * storage.num_transitions_per_env
         if num_mini_batches <= 0 or partition_size % num_mini_batches:
             dimension = "num_envs" if recurrent else "num_envs * num_transitions_per_env"
@@ -166,6 +176,7 @@ class PPO:
         self.use_mixed_precision = use_mixed_precision
         self.actor_forward_context = None
         self._update_iteration = 0
+        self._update_graph = PPOGraph(self, use_fused_ppo_loss) if use_cuda_graph else None
 
     def act(self, obs: TensorDict) -> torch.Tensor:
         """Sample actions and store transition data."""
@@ -237,26 +248,52 @@ class PPO:
             num_decays = max(0, (self._update_iteration - decay["start_iter"]) // decay["interval"] + 1)
             self.entropy_coef = max(decay["end_coef"], self._initial_entropy_coef * decay["factor"] ** num_decays)
 
-        mean_losses = defaultdict(float)
-        mirror_loss_metric = None
         log_mirror_loss = self._mirror_loss_log_interval is not None and (
             self._update_iteration % self._mirror_loss_log_interval == 0
         )
 
-        # Get mini batch generator
-        if self.actor.is_recurrent or self.critic.is_recurrent:
-            generator = self.storage.recurrent_mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
+        # The diagnostic forward only runs on the first mini-batch of selected iterations.
+        if self._update_graph is not None and not log_mirror_loss:
+            mean_losses = self._update_graph.update()
         else:
-            generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
+            mean_losses = self._updates(log_mirror_loss=log_mirror_loss)
+        if self._update_graph is not None:
+            self.learning_rate = self.optimizer.param_groups[0]["lr"].item()
 
-        # Iterate over batches
-        for minibatch in generator:
-            original_batch_size = minibatch.observations.batch_size[0]
+        # Update the normalizers from the collected rollout after optimization
+        obs = self.storage.observations.flatten(0, 1)
+        self.actor.update_normalization(obs)
+        self.critic.update_normalization(obs)
+
+        # Clear the storage
+        self.storage.clear()
+        self._update_iteration += 1
+
+        return mean_losses
+
+    def _updates(self, *, log_mirror_loss: bool = False) -> dict[str, torch.Tensor]:
+        mean_losses = defaultdict(float)
+        mirror_loss_metric = None
+
+        # Mirror diagnostics need the original observations, even when inputs can be reused.
+        graph = self._update_graph
+        if graph is not None and not log_mirror_loss and graph.can_reuse_inputs():
+            batches = graph.prepare_batches()
+            compute_loss = graph.compute_loss
+        else:
+            recurrent = self.actor.is_recurrent or self.critic.is_recurrent
+            generate = self.storage.recurrent_mini_batch_generator if recurrent else self.storage.mini_batch_generator
+            batches = generate(self.num_mini_batches, self.num_learning_epochs)
+            compute_loss = self.compute_loss
+
+        for minibatch in batches:
+            if log_mirror_loss:
+                original_batch_size = minibatch.observations.batch_size[0]
             # Optionally use mixed precision for the forward pass and loss computation
             with torch.amp.autocast(  # type: ignore
                 device_type=torch.device(self.device).type, enabled=self.use_mixed_precision, dtype=torch.bfloat16
             ):
-                opt_losses, non_opt_losses = self.compute_loss(minibatch)
+                opt_losses, non_opt_losses = compute_loss(minibatch)
 
             # Detached diagnostics are opt-in and evaluated on one mini-batch per selected PPO update.
             if log_mirror_loss:
@@ -291,15 +328,6 @@ class PPO:
                 returns.var(unbiased=False) + 1e-8
             )
 
-        # Update the normalizers from the collected rollout after optimization
-        obs = self.storage.observations.flatten(0, 1)
-        self.actor.update_normalization(obs)
-        self.critic.update_normalization(obs)
-
-        # Clear the storage
-        self.storage.clear()
-        self._update_iteration += 1
-
         return mean_losses
 
     def compute_loss(self, minibatch: RolloutStorage.Batch) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
@@ -319,8 +347,11 @@ class PPO:
         # Recompute actions log prob and entropy for current batch of transitions
         # Note: We need to do this because we updated the policy with the new parameters
         self.forward_actor_for_update(minibatch)
-        actions_log_prob = self.actor.get_output_log_prob(minibatch.actions)  # type: ignore
         values = self.critic(minibatch.observations, masks=minibatch.masks, hidden_state=minibatch.hidden_states[1])
+        return self._loss_from_predictions(minibatch, original_batch_size, values)
+
+    def _loss_from_predictions(self, minibatch: RolloutStorage.Batch, original_batch_size: int, values: torch.Tensor):
+        actions_log_prob = self.actor.get_output_log_prob(minibatch.actions)  # type: ignore
         # Note: We only keep the distribution parameters and entropy of the first augmentation (the original one)
         distribution_params = tuple(p[:original_batch_size] for p in self.actor.distribution.params)
         entropy = self.actor.output_entropy[:original_batch_size]
@@ -336,22 +367,25 @@ class PPO:
                 kl_mean /= self.gpu_world_size
 
             if self.desired_kl is not None and self.schedule == "adaptive":
-                # Update the learning rate only on the main process
-                if self.gpu_global_rank == 0:
-                    if kl_mean > self.desired_kl * 2.0:
-                        self.learning_rate = max(1e-5, self.learning_rate / 1.5)
-                    elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
-                        self.learning_rate = min(1e-2, self.learning_rate * 1.5)
+                if self._update_graph is not None:
+                    self._update_graph.adapt_learning_rate(kl_mean)
+                else:
+                    # Update the learning rate only on the main process
+                    if self.gpu_global_rank == 0:
+                        if kl_mean > self.desired_kl * 2.0:
+                            self.learning_rate = max(1e-5, self.learning_rate / 1.5)
+                        elif kl_mean < self.desired_kl / 2.0 and kl_mean > 0.0:
+                            self.learning_rate = min(1e-2, self.learning_rate * 1.5)
 
-                # Update the learning rate for all GPUs
-                if self.is_multi_gpu:
-                    lr_tensor = torch.tensor(self.learning_rate, device=self.device)
-                    torch.distributed.broadcast(lr_tensor, src=0)
-                    self.learning_rate = lr_tensor.item()
+                    # Update the learning rate for all GPUs
+                    if self.is_multi_gpu:
+                        lr_tensor = torch.tensor(self.learning_rate, device=self.device)
+                        torch.distributed.broadcast(lr_tensor, src=0)
+                        self.learning_rate = lr_tensor.item()
 
-                # Update the learning rate for all parameter groups
-                for param_group in self.optimizer.param_groups:
-                    param_group["lr"] = self.learning_rate
+                    # Update the learning rate for all parameter groups
+                    for param_group in self.optimizer.param_groups:
+                        param_group["lr"] = self.learning_rate
 
         # Surrogate loss
         ratio = torch.exp(actions_log_prob - minibatch.old_actions_log_prob.squeeze(-1))  # type: ignore
@@ -405,7 +439,7 @@ class PPO:
 
     def gradient_step(self, loss: torch.Tensor):
         # Compute the gradients for PPO
-        self.optimizer.zero_grad()
+        self.optimizer.zero_grad(set_to_none=self._update_graph is None)
         loss.backward()
 
         # Collect gradients from all GPUs
@@ -435,6 +469,14 @@ class PPO:
             **model_checkpoint_entries("critic", self._raw_critic),
             "optimizer_state_dict": self.optimizer.state_dict(),
         }
+        if self._update_graph is not None:
+            # Save plain learning rates so eager training can resume the same checkpoint.
+            state = saved_dict["optimizer_state_dict"]
+            for part in state.get("optimizers", [state]):
+                for group in part["param_groups"]:
+                    group["lr"] = self.learning_rate
+                    if "capturable" in group:
+                        group["capturable"] = False
         return saved_dict
 
     def load(self, loaded_dict: dict, load_cfg: dict | None, strict: bool) -> bool:
@@ -455,7 +497,10 @@ class PPO:
             self._raw_critic.load_state_dict(loaded_dict["critic_state_dict"], strict=strict)
         if load_cfg.get("optimizer"):
             self.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
-            self.learning_rate = self.optimizer.param_groups[0]["lr"]
+            self.learning_rate = float(self.optimizer.param_groups[0]["lr"])
+            if self._update_graph is not None:
+                self._update_graph.invalidate()
+                self._update_graph.prepare_optimizer()
         load_iteration = load_cfg.get("iteration", False)
         if load_iteration and self._entropy_coef_decay is not None and "iter" in loaded_dict:
             self._update_iteration = loaded_dict["iter"]
@@ -467,6 +512,8 @@ class PPO:
 
     def compile(self, mode: str | None = None) -> None:
         """Compile actor and critic for training while keeping raw modules for checkpoints/export."""
+        if mode is not None and self._update_graph is not None:
+            raise ValueError("Use PPO CUDA graphs with torch_compile_mode=None.")
         self.actor = compile_model(self._raw_actor, mode)  # type: ignore
         self.critic = compile_model(self._raw_critic, mode)  # type: ignore
 

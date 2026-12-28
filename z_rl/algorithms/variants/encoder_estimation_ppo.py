@@ -21,6 +21,10 @@ from ..ppo import PPO
 class EncoderEstimationPPO(PPO):
     """PPO with an auxiliary MSE loss on the leading entries of the actor latent."""
 
+    _supports_cuda_graph = True
+    # Keep observations for the privileged targets and recompute the trainable encoder on every mini-batch.
+    _graph_cache_actor_input = False
+
     def __init__(
         self,
         *args,
@@ -43,10 +47,14 @@ class EncoderEstimationPPO(PPO):
         if int(actor.latent_dim) < self.target_obs_selector.dim:
             raise ValueError(f"Actor latent_dim ({actor.latent_dim}) < target_dim ({self.target_obs_selector.dim}).")
 
-    def compute_loss(
-        self, minibatch: RolloutStorage.Batch
+    def capture_config(self) -> tuple[float]:
+        """Recapture the update when the auxiliary loss weight changes."""
+        return (self.estimation_loss_coef,)
+
+    def _compute_loss_terms(
+        self, minibatch: RolloutStorage.Batch, original_batch_size: int, values: torch.Tensor
     ) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
-        opt_losses, non_opt_losses = super().compute_loss(minibatch)
+        opt_losses, non_opt_losses = super()._compute_loss_terms(minibatch, original_batch_size, values)
         target = self.target_obs_selector.select(minibatch.observations[self.target_obs_group_name])
         pred = self.actor_forward_context["latent"][..., : self.target_obs_selector.dim]
         opt_losses["estimation_loss"] = F.mse_loss(pred, target)

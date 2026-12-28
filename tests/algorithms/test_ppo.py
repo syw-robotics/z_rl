@@ -83,12 +83,25 @@ def _make_critic(obs: TensorDict, obs_groups: dict, **kwargs: object) -> MLPMode
     return MLPModel(obs, obs_groups, "critic", 1, **defaults)
 
 
-def _build_ppo(**overrides: object) -> tuple[PPO, TensorDict]:
+def _build_ppo(*, estimation: bool = False, **overrides: object) -> tuple[PPO, TensorDict]:
     """Build a PPO instance with small networks for testing."""
     device = str(overrides.get("device", "cpu"))
     obs = make_obs(NUM_ENVS, OBS_DIM, device)
     obs_groups = {"actor": ["policy"], "critic": ["policy"]}
-    actor = _make_actor(obs, obs_groups, NUM_ACTIONS)
+    if estimation:
+        from z_rl.algorithms.variants.encoder_estimation_ppo import EncoderEstimationPPO
+        from z_rl.models.variants.group_mlp_encoder_model import GroupMLPEncoderModel
+
+        actor = GroupMLPEncoderModel(
+            obs, obs_groups, "actor", NUM_ACTIONS, hidden_dims=[32, 32],
+            encoder_cfgs={"policy": {"output_dim": 8, "hidden_dims": [16]}},
+            distribution_cfg={"class_name": "GaussianDistribution", "init_std": 1.0},
+            obs_group_time_slice_map={"policy": {"last": slice(0, OBS_DIM)}},
+            obs_format={"policy": {"base_lin_vel": (0, 3)}},
+        )
+        overrides["target_obs_group_name"] = "policy"
+    else:
+        actor = _make_actor(obs, obs_groups, NUM_ACTIONS)
     critic = _make_critic(obs, obs_groups)
     storage = RolloutStorage("rl", NUM_ENVS, NUM_STEPS, obs, [NUM_ACTIONS], device=device)
 
@@ -106,7 +119,7 @@ def _build_ppo(**overrides: object) -> tuple[PPO, TensorDict]:
         desired_kl=0.01,
     )
     defaults.update(overrides)
-    ppo = PPO(actor, critic, storage, **defaults)
+    ppo = (EncoderEstimationPPO if estimation else PPO)(actor, critic, storage, **defaults)
     return ppo, obs
 
 
@@ -641,10 +654,22 @@ def test_ppo_graph_requires_cuda() -> None:
         _build_ppo(use_cuda_graph=True)
 
 
+@pytest.mark.parametrize("estimation", [False, True])
+def test_ppo_graph_requires_explicit_opt_in(estimation: bool) -> None:
+    """A subclass may add losses in compute_loss(), which cached forwards skip."""
+    ppo, _ = _build_ppo(estimation=estimation)
+    variant = type("CustomPPO", (type(ppo),), {})
+    with pytest.raises(ValueError, match="CustomPPO does not support"):
+        variant(ppo.actor, ppo.critic, ppo.storage, device="cuda", use_cuda_graph=True)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("optimizer", ["adam", "muon_adamw"])
-@pytest.mark.parametrize("mixed_precision,fused", [(False, False), (True, False), (True, True)])
-def test_ppo_graph_replay_and_resume(optimizer: str, mixed_precision: bool, fused: bool) -> None:
+@pytest.mark.parametrize(
+    "mixed_precision,fused,estimation",
+    [(False, False, False), (True, False, False), (True, True, False), (True, False, True), (True, True, True)],
+)
+def test_ppo_graph_replay_and_resume(optimizer: str, mixed_precision: bool, fused: bool, estimation: bool) -> None:
     """Compare replay with native Muon or an uncaptured update using the same kernels."""
     if optimizer == "muon_adamw" and not hasattr(torch.optim, "Muon"):
         pytest.skip("PyTorch Muon required")
@@ -658,8 +683,12 @@ def test_ppo_graph_replay_and_resume(optimizer: str, mixed_precision: bool, fuse
                 torch.cat([actions, actions]) if actions is not None else None,
             )
 
+    if fused:
+        # Each model and optimizer pair specializes the same compiled forward.
+        torch.compiler.reset()
     torch.manual_seed(43)
     options = dict(
+        estimation=estimation,
         device="cuda",
         optimizer=optimizer,
         schedule="adaptive",
@@ -694,18 +723,21 @@ def test_ppo_graph_replay_and_resume(optimizer: str, mixed_precision: bool, fuse
             if alg is eager:
                 expected_rng = torch.cuda.get_rng_state()
         assert torch.equal(torch.cuda.get_rng_state(), expected_rng)
+        assert ("estimation_loss" in losses[1]) == estimation
         assert ("mirror_loss_detach" in losses[1]) == (iteration % 6 == 0)
         assert captured.learning_rate == eager.learning_rate
         torch.testing.assert_close(captured.actor.output_std, eager.actor.output_std, rtol=0, atol=0)
         torch.testing.assert_close(losses[1], losses[0], rtol=0, atol=0)
         for a, b in ((captured.actor, eager.actor), (captured.critic, eager.critic)):
             torch.testing.assert_close(a.state_dict(), b.state_dict(), rtol=0, atol=0)
+            for p, q in zip(a.parameters(), b.parameters()):
+                torch.testing.assert_close(p.grad, q.grad, rtol=0, atol=0)
     assert captured._update_graph.graph is not None
     saved = copy.deepcopy(captured.save())
     captured.load(saved, None, True)
     assert captured._update_graph.graph is None
     assert all(group["lr"].is_cuda for group in captured.optimizer.param_groups)
-    plain, _ = _build_ppo(device="cuda", optimizer=optimizer, schedule="adaptive")
+    plain, _ = _build_ppo(device="cuda", optimizer=optimizer, schedule="adaptive", estimation=estimation)
     plain.load(saved, None, True)
     assert all(isinstance(group["lr"], float) for group in plain.optimizer.param_groups)
     plain.storage = captured.storage

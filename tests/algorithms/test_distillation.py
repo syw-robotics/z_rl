@@ -73,6 +73,23 @@ def _fill_distillation_storage(alg: Distillation, obs: TensorDict) -> None:
 class TestDistillationLoss:
     """Tests for distillation loss computation."""
 
+    def test_behavior_reports_mean_over_steps_and_epochs(self) -> None:
+        """The GPU accumulator must report a Python scalar averaged over the entire update."""
+        alg, obs, _ = _make_distillation_setup(num_learning_epochs=2)
+        _fill_distillation_storage(alg, obs)
+        losses = []
+
+        def record_loss(actions: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+            loss = torch.nn.functional.mse_loss(actions, targets)
+            losses.append(loss.detach())
+            return loss
+
+        alg.loss_fn = record_loss
+        result = alg.update()["behavior"]
+        assert isinstance(result, float)
+        assert len(losses) == NUM_STEPS * 2
+        assert result == pytest.approx(torch.stack(losses).mean().item())
+
     def test_loss_decreases_over_updates(self) -> None:
         """Behavior loss should decrease over repeated update() calls (learning signal works)."""
         alg, obs, _storage = _make_distillation_setup(gradient_length=3, num_learning_epochs=2)

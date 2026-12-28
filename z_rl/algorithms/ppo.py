@@ -45,6 +45,10 @@ class PPO:
     critic: MLPModel
     """The critic model."""
 
+    # Input reuse bypasses compute_loss(). Each concrete class must opt in explicitly.
+    _supports_cuda_graph = True
+    _graph_cache_actor_input = True
+
     def __init__(
         self,
         actor: MLPModel,
@@ -83,8 +87,10 @@ class PPO:
         if use_cuda_graph:
             if torch.device(device).type != "cuda" or multi_gpu_cfg is not None:
                 raise ValueError("PPO CUDA graphs require a single CUDA device.")
-            if type(self) is not PPO or recurrent or type(actor.distribution) is not GaussianDistribution:
-                raise ValueError("PPO CUDA graphs require standard feedforward PPO with GaussianDistribution.")
+            if not vars(type(self)).get("_supports_cuda_graph", False):
+                raise ValueError(f"{type(self).__name__} does not support PPO CUDA graphs.")
+            if recurrent or type(actor.distribution) is not GaussianDistribution:
+                raise ValueError("PPO CUDA graphs require feedforward models with GaussianDistribution.")
         partition_size = storage.num_envs if recurrent else storage.num_envs * storage.num_transitions_per_env
         if num_mini_batches <= 0 or partition_size % num_mini_batches:
             dimension = "num_envs" if recurrent else "num_envs * num_transitions_per_env"
@@ -348,9 +354,9 @@ class PPO:
         # Note: We need to do this because we updated the policy with the new parameters
         self.forward_actor_for_update(minibatch)
         values = self.critic(minibatch.observations, masks=minibatch.masks, hidden_state=minibatch.hidden_states[1])
-        return self._loss_from_predictions(minibatch, original_batch_size, values)
+        return self._compute_loss_terms(minibatch, original_batch_size, values)
 
-    def _loss_from_predictions(self, minibatch: RolloutStorage.Batch, original_batch_size: int, values: torch.Tensor):
+    def _compute_loss_terms(self, minibatch: RolloutStorage.Batch, original_batch_size: int, values: torch.Tensor):
         actions_log_prob = self.actor.get_output_log_prob(minibatch.actions)  # type: ignore
         # Note: We only keep the distribution parameters and entropy of the first augmentation (the original one)
         distribution_params = tuple(p[:original_batch_size] for p in self.actor.distribution.params)
@@ -438,8 +444,8 @@ class PPO:
         )
 
     def gradient_step(self, loss: torch.Tensor):
-        # Compute the gradients for PPO
-        self.optimizer.zero_grad(set_to_none=self._update_graph is None)
+        # Capture writes gradients directly. Eager diagnostics must keep the buffers used by replay.
+        self.optimizer.zero_grad(set_to_none=self._update_graph is None or self._update_graph.graph is None)
         loss.backward()
 
         # Collect gradients from all GPUs

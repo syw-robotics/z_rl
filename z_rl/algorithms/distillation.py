@@ -155,7 +155,7 @@ class Distillation:
     def update(self) -> dict[str, float]:
         """Run optimization epochs over stored batches and return mean losses."""
         self.num_updates += 1
-        mean_behavior_loss = 0
+        behavior_loss_sum = torch.zeros((), device=self.device)
         loss = 0
         cnt = 0
 
@@ -176,19 +176,12 @@ class Distillation:
 
                 # Total loss
                 loss = loss + behavior_loss
-                mean_behavior_loss += behavior_loss.item()
+                behavior_loss_sum.add_(behavior_loss.detach())
                 cnt += 1
 
                 # Gradient step
                 if cnt % self.gradient_length == 0:
-                    self.optimizer.zero_grad()
-                    loss.backward()
-                    if self.is_multi_gpu:
-                        self.reduce_parameters()
-                    if self.max_grad_norm:
-                        nn.utils.clip_grad_norm_(self.student.parameters(), self.max_grad_norm)
-                    self.optimizer.step()
-                    self.student.detach_hidden_state()
+                    self.gradient_step(loss)
                     loss = 0
 
                 # Reset dones
@@ -203,16 +196,24 @@ class Distillation:
         # Update the normalizer from the collected rollout after optimization
         self.student.update_normalization(self.storage.observations.flatten(0, 1))  # type: ignore
 
-        # Divide the loss by the number of updates
-        mean_behavior_loss /= cnt
-
-        # Construct the loss dictionary
-        loss_dict = {"behavior": mean_behavior_loss}
+        # Synchronize only once, after all optimization epochs.
+        loss_dict = {"behavior": (behavior_loss_sum / cnt).item()}
 
         # Clear the storage
         self.storage.clear()
 
         return loss_dict
+
+    def gradient_step(self, loss: torch.Tensor) -> None:
+        """Apply one accumulated gradient and truncate the student's recurrent history."""
+        self.optimizer.zero_grad()
+        loss.backward()
+        if self.is_multi_gpu:
+            self.reduce_parameters()
+        if self.max_grad_norm:
+            nn.utils.clip_grad_norm_(self.student.parameters(), self.max_grad_norm)
+        self.optimizer.step()
+        self.student.detach_hidden_state()
 
     def train_mode(self) -> None:
         """Set train mode for the student and keep the teacher in eval mode."""

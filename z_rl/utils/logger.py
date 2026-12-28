@@ -60,6 +60,9 @@ class Logger:
 
         # Create buffers
         self.ep_extras = []
+        # Checking for finished episodes in Python would make the CPU wait for CUDA at every step.
+        # Buffer per-step snapshots on the device and transfer rewards and lengths together at rollout end.
+        self._episodes = []
         self.rewbuffer = deque(maxlen=100)
         self.lenbuffer = deque(maxlen=100)
         self.cur_reward_sum = torch.zeros(self.num_envs, dtype=torch.float, device=self.device)
@@ -121,20 +124,18 @@ class Logger:
             self.cur_reward_sum += rewards
             self.cur_episode_length += 1
 
-            # Clear data for completed episodes — use a boolean mask to avoid the
-            # CPU sync from (dones > 0).nonzero() on every step.
-            done_mask = dones.squeeze(-1) > 0
-            if torch.any(done_mask):
-                self.rewbuffer.extend(self.cur_reward_sum[done_mask].cpu().numpy().tolist())
-                self.lenbuffer.extend(self.cur_episode_length[done_mask].cpu().numpy().tolist())
-                self.cur_reward_sum[done_mask] = 0
-                self.cur_episode_length[done_mask] = 0
+            done_mask = dones.reshape(-1) > 0
+            # torch.stack copies the totals before the in-place reset clears them for finished environments.
+            self._episodes.append(torch.stack((done_mask, self.cur_reward_sum, self.cur_episode_length)))
+            self.cur_reward_sum.masked_fill_(done_mask, 0)
+            self.cur_episode_length.masked_fill_(done_mask, 0)
+            if not done_mask.is_cuda or len(self._episodes) >= self.cfg.get("num_steps_per_env", 1):
+                self._flush_episodes()
 
             # Filter per-environment metrics with the same done mask.
             ep_info = extras.get("episode", extras.get("log"))
             log_on_done = bool(extras.get("log_on_done"))
-            any_done = done_mask.any()
-            if ep_info is not None and (not log_on_done or any_done):
+            if ep_info is not None and (not log_on_done or done_mask.any()):
                 if log_on_done:
                     env_ids = done_mask.nonzero(as_tuple=False)[:, 0]
                     scales = extras.get("log_scale", {})
@@ -143,6 +144,16 @@ class Logger:
                         for key, value in ep_info.items()
                     }
                 self.ep_extras.append(ep_info)
+
+    def _flush_episodes(self) -> None:
+        if self._episodes:
+            # Preserve completion order by step, then environment. Only the newest entries fit in the deques.
+            steps = torch.cat(self._episodes, dim=1)
+            finished = steps[1:, steps[0] > 0]
+            rewards, lengths = finished[:, -self.rewbuffer.maxlen :].tolist()
+            self.rewbuffer.extend(rewards)
+            self.lenbuffer.extend(lengths)
+            self._episodes.clear()
 
     def log(
         self,
@@ -165,6 +176,7 @@ class Logger:
         If videos are available, they are uploaded to the logging service as well.
         """
         if self.writer is not None:
+            self._flush_episodes()
             if collection_size is None:
                 collection_size = self.cfg["num_steps_per_env"] * self.num_envs * self.gpu_world_size
             iteration_time = collect_time + learn_time
@@ -177,7 +189,8 @@ class Logger:
                 # Iterate over all keys in first-seen order while removing duplicates.
                 ep_extra_keys = dict.fromkeys(k for ep_info in self.ep_extras for k in ep_info)
                 for key in ep_extra_keys:
-                    infotensor = torch.tensor([], device=self.device)
+                    # Preserve floating-point means for integer metrics.
+                    values = [torch.empty(0, device=self.device)]
                     # Iterate over all steps
                     for ep_info in self.ep_extras:
                         # Handle missing, scalar, and zero dimensional tensors
@@ -187,8 +200,8 @@ class Logger:
                             ep_info[key] = torch.Tensor([ep_info[key]])
                         if len(ep_info[key].shape) == 0:
                             ep_info[key] = ep_info[key].unsqueeze(0)
-                        infotensor = torch.cat((infotensor, ep_info[key].to(self.device)))
-                    value = torch.mean(infotensor)
+                        values.append(ep_info[key].to(self.device))
+                    value = torch.cat(values).mean()
                     if "/" in key:
                         self.writer.add_scalar(key, value, it)  # type: ignore
                         extras_string += f"""{f"{key}:":>{pad}} {value:.4f}\n"""

@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""CUDA graph execution for standard feedforward PPO."""
+"""CUDA graph execution for feedforward PPO."""
 
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ class PPOGraph(GraphedUpdate):
             ppo.entropy_coef, ppo.value_loss_coef, ppo.clip_param, ppo.max_grad_norm,
             ppo.use_clipped_value_loss, ppo.normalize_advantage_per_mini_batch,
             ppo.desired_kl, ppo.schedule,
-            graph_config([ppo.actor, ppo.critic], [ppo.optimizer]),
+            graph_config([ppo, ppo.actor, ppo.critic], [ppo.optimizer]),
         )
 
     def _state(self) -> list[torch.Tensor]:
@@ -124,28 +124,33 @@ class PPOGraph(GraphedUpdate):
             ppo.use_mixed_precision
             and ppo.num_learning_epochs > 1
             and type(ppo.storage) is RolloutStorage
-            and _can_cache_input(ppo.actor)
+            and (not ppo._graph_cache_actor_input or _can_cache_input(ppo.actor))
             and _can_cache_input(ppo.critic)
             and not ppo._use_mirror_loss
             and not ppo.normalize_advantage_per_mini_batch
         )
 
     def prepare_batches(self) -> list:
-        """Shuffle, mirror and normalize once per update, then release raw observations."""
+        """Reuse augmented batches and fixed inputs, keeping observations for trainable encoders."""
         ppo = self.ppo
         batches = []
         for batch in ppo.storage.mini_batch_generator(ppo.num_mini_batches, 1):
             size = batch.observations.batch_size[0]
             if ppo._use_symmetry_augmentation:
                 ppo.symmetry.augment_batch(batch, size)
-            actor_input = ppo.actor.get_latent(batch.observations).bfloat16()
             critic_input = ppo.critic.get_latent(batch.observations).bfloat16()
-            batch.observations = None
+            actor_input = None
+            if ppo._graph_cache_actor_input:
+                actor_input = ppo.actor.get_latent(batch.observations).bfloat16()
+                batch.observations = None
             batches.append((batch, size, actor_input, critic_input))
         return batches * ppo.num_learning_epochs
 
     def _forward_and_loss(self, inputs: tuple) -> tuple[dict[str, torch.Tensor], dict[str, torch.Tensor]]:
         batch, size, actor_input, critic_input = inputs
-        self.ppo.actor.forward_from_latent(actor_input, stochastic_output=True)
+        if actor_input is None:
+            self.ppo.forward_actor_for_update(batch)
+        else:
+            self.ppo.actor.forward_from_latent(actor_input, stochastic_output=True)
         values = self.ppo.critic.forward_from_latent(critic_input)
-        return self.ppo._loss_from_predictions(batch, size, values)
+        return self.ppo._compute_loss_terms(batch, size, values)

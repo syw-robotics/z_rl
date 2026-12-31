@@ -5,7 +5,7 @@
 
 """Environment interfaces for RL and model-based training."""
 
-from .model_env import ModelEnvTask
+from .differentiable_env import DifferentiableEnv, Trajectory
 from .vec_env import VecEnv
 
-__all__ = ["ModelEnvTask", "VecEnv"]
+__all__ = ["DifferentiableEnv", "Trajectory", "VecEnv"]

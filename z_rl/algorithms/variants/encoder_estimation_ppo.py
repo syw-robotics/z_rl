@@ -8,12 +8,14 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from functools import cached_property
 
 import torch
 import torch.nn.functional as F
 
+from z_rl.extensions import TensorMirrorSpec
 from z_rl.storage import RolloutStorage
-from z_rl.utils import resolve_target_obs_term_selector
+from z_rl.utils import ObsSelector, resolve_target_obs_term_selector
 
 from ..ppo import PPO
 
@@ -33,19 +35,27 @@ class EncoderEstimationPPO(PPO):
         estimation_loss_coef: float = 1.0,
         **kwargs,
     ) -> None:
-        super().__init__(*args, **kwargs)
         self.target_obs_group_name = target_obs_group_name
+        self.target_obs_term_names = target_obs_term_names
         self.estimation_loss_coef = estimation_loss_coef
+        super().__init__(*args, **kwargs)
+        if int(self._raw_actor.latent_dim) < self.target_obs_selector.dim:
+            raise ValueError(
+                f"Actor latent_dim ({self._raw_actor.latent_dim}) < target_dim ({self.target_obs_selector.dim})."
+            )
 
-        actor = self._raw_actor
-        self.target_obs_selector = resolve_target_obs_term_selector(
-            target_obs_group_name,
-            target_obs_term_names,
-            actor.obs_group_time_slice_map,
-            actor.obs_format,
+    @cached_property
+    def target_obs_selector(self) -> ObsSelector:
+        """Share the same feature selection between the loss and optional weight projection."""
+        return resolve_target_obs_term_selector(
+            self.target_obs_group_name,
+            self.target_obs_term_names,
+            self._raw_actor.obs_group_time_slice_map,
+            self._raw_actor.obs_format,
         )
-        if int(actor.latent_dim) < self.target_obs_selector.dim:
-            raise ValueError(f"Actor latent_dim ({actor.latent_dim}) < target_dim ({self.target_obs_selector.dim}).")
+
+    def _projection_target(self, obs_specs: dict[str, TensorMirrorSpec]) -> TensorMirrorSpec:
+        return obs_specs[self.target_obs_group_name].select(self.target_obs_selector)
 
     def capture_config(self) -> tuple[float]:
         """Recapture the update when the auxiliary loss weight changes."""

@@ -11,6 +11,7 @@ from isaaclab.envs import ManagerBasedRLEnv
 from isaaclab.managers import ObservationManager, ObservationTermCfg
 
 from z_rl.env import VecEnv
+from z_rl.extensions import TensorMirrorSpec
 from z_rl.utils import ObsSelector
 
 
@@ -238,12 +239,13 @@ class ZRlVecEnvWrapper(VecEnv):
 
         return compute_metrics
 
-    def compile_symmetry(self) -> None:
+    def compile_symmetry(self) -> tuple[dict[str, TensorMirrorSpec], TensorMirrorSpec]:
         """Compile declared observation/action symmetry once for training."""
         if self._symmetry_compiler is None:
             from .symmetry import IsaacLabSymmetryCompiler
 
             self._symmetry_compiler = IsaacLabSymmetryCompiler(self)
+        return self._symmetry_compiler.obs_specs, self._symmetry_compiler.action_spec
 
     def augment_symmetry(
         self,

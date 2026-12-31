@@ -9,7 +9,8 @@ from tensordict import TensorDict
 from torch import Tensor, nn
 from typing import Any
 
-from z_rl.env import ModelEnvTask
+from z_rl.algorithms.rollout import rollout
+from z_rl.env import DifferentiableEnv
 from z_rl.utils.cuda_graph import clip_grad_norm
 from z_rl.utils.opt import build_optimizer
 
@@ -30,7 +31,7 @@ class SHAC:
     """Short-horizon actor-critic through learned, frozen dynamics.
 
     Advances policy and dynamics sequentially, then evaluates all imagined transitions
-    together via ``task.evaluate_rollout``. World-model updates do not happen here.
+    together via ``env.evaluate``. World-model updates do not happen here.
 
     Reference:
         - SHAC: https://arxiv.org/abs/2204.07137
@@ -41,8 +42,7 @@ class SHAC:
         self,
         actor: nn.Module,
         critic: nn.Module,
-        world_model: nn.Module,
-        task: ModelEnvTask,
+        env: DifferentiableEnv,
         horizon: int = 32,
         gamma: float = 0.99,
         lam: float = 0.95,
@@ -59,7 +59,7 @@ class SHAC:
         use_mixed_precision: bool = True,
     ) -> None:
         self.actor, self.critic = actor, critic
-        self.world_model, self.task = world_model, task
+        self.env = env
         self.horizon, self.gamma, self.lam = horizon, gamma, lam
         self.critic_epochs, self.critic_minibatches = critic_epochs, critic_minibatches
         self.max_grad_norm, self.max_grad_value = max_grad_norm, max_grad_value
@@ -89,7 +89,7 @@ class SHAC:
         self.learning_rate = actor_learning_rate
 
         # Compile only the hot inner step and batched evaluation, leaving scheduling outside.
-        self._evaluate_rollout = torch.compile(self.task.evaluate_rollout)
+        self._evaluate = torch.compile(env.evaluate)
 
     def capture_config(self) -> tuple[Any, ...]:
         """CUDA graph capture configuration."""
@@ -108,83 +108,26 @@ class SHAC:
         """Autocast the computation to the appropriate device and dtype."""
         return torch.autocast(device.type, dtype=torch.bfloat16, enabled=self.use_mixed_precision)
 
-    def _schedule(self, start: dict[str, Tensor]) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-        """Schedule the rollout for each trajectory."""
-        commands, truncated = self.task.rollout_schedule(start, self.horizon)
-        steps = torch.arange(1, self.horizon + 1, device=truncated.device)[:, None]
-        lengths = torch.where(truncated, steps, self.horizon).amin(0)
-        return commands, truncated, lengths, steps
-
-    @torch.compile
-    def _imagined_step(
-        self,
-        state: Tensor,
-        actor_obs: TensorDict,
-        goal: Tensor,
-        next_goal: Tensor,
-        wm_context: Tensor,
-        next_policy_goal: Tensor,
-    ) -> tuple[Tensor, TensorDict, Tensor]:
-        """Take a single step in the imagined trajectory."""
-        action = self.actor(actor_obs)
-        dynamics_action = self.task.dynamics_action(action, goal)
-        next_state = self.world_model.step(state, dynamics_action, wm_context)
-        next_actor_obs = self.task.next_policy_observations(
-            actor_obs, next_state, action, wm_context, next_goal, next_policy_goal
-        )
-        return next_state, next_actor_obs, action
-
-    def _imagined_rollout(
-        self, start: dict[str, Tensor], commands: Tensor, advance: Tensor
-    ) -> tuple[TensorDict, Tensor, Tensor]:
-        """Return H+1 critic observations and H differentiable rewards and soft termination flags.
-
-        ``advance[t]`` selects the samples whose next state feeds another valid step.
-        """
-        state = start["state"]
-        wm_context = start["wm_context"]
-        actor_obs, policy_goals = self.task.prepare_rollout(start, commands)
-        states, anchors, actions = [state], [], [start["previous_action"]]
-        for t in range(self.horizon):
-            anchors.append(state)
-            next_state, actor_obs, action = self._imagined_step(
-                state, actor_obs, commands[t], commands[t + 1], wm_context, policy_goals[t + 1]
-            )
-            states.append(next_state)
-            actions.append(action)
-            state = torch.where(advance[t, :, None], next_state, state)
-        wm_context_seq = wm_context.expand(self.horizon + 1, *wm_context.shape)
-        return self._evaluate_rollout(
-            torch.stack(states),
-            torch.stack(anchors),
-            torch.stack(actions),
-            wm_context_seq,
-            commands,
-            policy_goals,
-        )
-
     def update(self, start: dict[str, Tensor]) -> dict[str, Tensor]:
-        """SHAC maximizes imagined rewards plus a bootstrap, then fits V on the same rollout."""
-        commands, truncated, lengths, steps = self._schedule(start)
-        with freeze_modules(self.world_model, self.critic):
-            with self._autocast(lengths.device):
-                # rollout the imagined trajectory
-                obs, rewards, dones = self._imagined_rollout(start, commands, steps < lengths)
-                rows = torch.arange(lengths.size(0), device=lengths.device)
-                bootstrap = self.critic(obs[lengths, rows]).squeeze(-1)
+        """Maximize the bootstrapped return, then fit V on the same rollout."""
+        device = start["state"].device
+        with freeze_modules(self.env, self.critic):
+            with self._autocast(device):
+                traj = rollout(self.env, self.actor, start, self.horizon, compile_step=True)
+                obs, rewards, dones = self._evaluate(traj)
+                rows = torch.arange(traj.lengths.size(0), device=device)
+                bootstrap = self.critic(obs[traj.lengths, rows]).squeeze(-1)
             rewards, dones = rewards.float(), dones.float()
-
-            # compute the policy gradient objective
-            objective, survival = self._compute_objective(rewards, dones, truncated, bootstrap.float(), lengths)
-
-            # update the actor
+            objective, survival = self._compute_objective(
+                rewards, dones, traj.truncated, bootstrap.float(), traj.lengths
+            )
             metrics = self._update_actor(objective)
 
-            # update the critic
-            metrics["critic"] = self._update_critic(obs, rewards, dones, truncated, steps <= lengths)
-            metrics["imagined_reward"] = rewards.detach().mean()
-            metrics["survival"] = survival.detach().mean()
-            return metrics
+        steps = torch.arange(1, self.horizon + 1, device=device)[:, None]
+        metrics["critic"] = self._update_critic(obs, rewards, dones, traj.truncated, steps <= traj.lengths)
+        metrics["imagined_reward"] = rewards.detach().mean()
+        metrics["survival"] = survival.detach().mean()
+        return metrics
 
     def _compute_objective(
         self, rewards: Tensor, dones: Tensor, truncated: Tensor, bootstrap: Tensor, lengths: Tensor

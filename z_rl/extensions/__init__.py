@@ -7,6 +7,7 @@
 
 from .symmetry import (
     Symmetry,
+    SymmetryProjection,
     TensorMirrorSpec,
     augment_mirrored_tensor,
     build_obs_group_mirror_spec,
@@ -15,6 +16,7 @@ from .symmetry import (
 
 __all__ = [
     "Symmetry",
+    "SymmetryProjection",
     "TensorMirrorSpec",
     "augment_mirrored_tensor",
     "build_obs_group_mirror_spec",

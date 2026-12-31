@@ -1,15 +1,12 @@
 # Active Adaptation Adaptor for Z-RL
 
-This adaptor lets the current Z-RL on-policy runner use an [Active Adaptation
-(AA)](https://github.com/Agent-3154/active-adaptation) environment without constructing or importing an AA learning policy. It
-wraps AA above its backend-independent TorchRL environment boundary, so the same
-wrapper applies to IsaacLab, Mjlab, Mujoco, and Motrix environments supported by AA.
+> **Deprecated and unverified.** Tests in `tests/adaptor/` use mocks only. The adaptor has never been
+> verified against a real Active Adaptation environment or simulator.
+
+This adaptor wraps the TorchRL interface of [Active Adaptation (AA)](https://github.com/Agent-3154/active-adaptation)
+for the Z-RL on-policy runner.
 
 ## Scope
-
-**Testing:** no real AA/simulator coverage. `tests/adaptor/` uses a mocked AA env only.
-
-This early version supports:
 
 - Z-RL's flat continuous action interface with one named AA action input
 - explicit AA observation-group selection
@@ -23,7 +20,7 @@ continues with Z-RL's done-based return semantics without synchronizing the GPU
 to inspect discounts. Use `discount_mode="warn"` while validating a task, or
 `discount_mode="error"` to reject non-unit discounts.
 
-## Usage
+## Legacy usage
 
 AA must be initialized before constructing the environment because simulator
 startup and backend registration are process-scoped.
@@ -78,8 +75,8 @@ action-input transform once, then appends mirrored samples only while updating
 PPO mini-batches.
 
 ```python
-z_rl_cfg["algorithm"]["symmetry_augmentation"] = True
 z_rl_cfg["algorithm"]["symmetry_cfg"] = {
+    "method": "symmetry_augmentation",
     "use_mirror_loss": True,
     "mirror_loss_coeff": 0.1,
 }
@@ -101,10 +98,8 @@ completed-environment indices, so this path adds no device-host synchronization.
 AA currently has no public environment-only factory. Pin the AA version when
 updating AA; current adaptor tests are mocked and do not replace a real-env check.
 
-## TODO
+## Known limitations
 
-- Consume AA's per-step discount in Z-RL GAE for objective parity with AA PPO.
-- Coordinate AA and Z-RL distributed initialization for multi-GPU training.
-- Materialize and mirror AA functional observation groups.
-- Support image/channel symmetry and other non-vector observation layouts.
-- Add tests against a real Active Adaptation environment (current `tests/adaptor/` is fake-env only).
+- Z-RL GAE ignores AA's per-step discount.
+- AA and Z-RL distributed initialization are separate.
+- Symmetry transforms cover dense vectors only. Functional observation groups and images are unsupported.

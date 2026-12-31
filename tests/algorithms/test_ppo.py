@@ -16,6 +16,7 @@ import pytest
 
 from tests.conftest import make_obs
 from z_rl.algorithms.ppo import PPO
+from z_rl.extensions import TensorMirrorSpec
 from z_rl.models import MLPModel, RNNModel
 from z_rl.storage import RolloutStorage
 
@@ -149,14 +150,77 @@ def test_entropy_coef_decay_weights_minibatches() -> None:
     assert weights == pytest.approx([coef for coef in expected for _ in range(num_batches)])
 
 
-def test_symmetry_augmentation_is_the_authoritative_rollout_switch() -> None:
-    ppo, _ = _build_ppo(
-        symmetry_augmentation=True,
-        symmetry_cfg={"env": _PassthroughSymmetryEnv()},
-    )
+def test_symmetry_method_selects_augmentation() -> None:
+    """The symmetry method controls rollout augmentation."""
+    ppo, _ = _build_ppo(symmetry_cfg={"env": _PassthroughSymmetryEnv(), "method": "symmetry_augmentation"})
 
     assert ppo._use_symmetry_augmentation
-    assert ppo.symmetry._batch_is_augmented
+    assert ppo.symmetry_projection is None
+
+
+def test_reject_invalid_symmetry_methods() -> None:
+    """Reject mistyped methods and redundant mirror loss before rollout."""
+    env = _PassthroughSymmetryEnv()
+    with pytest.raises(ValueError, match="method"):
+        _build_ppo(symmetry_cfg=dict(env=env, method="typo"))
+    with pytest.raises(ValueError, match="mirror loss"):
+        _build_ppo(symmetry_cfg=dict(env=env, method="weight_projection", use_mirror_loss=True))
+
+
+@pytest.mark.parametrize("std_type", ["scalar", "log"])
+def test_weight_projection_preserves_policy_and_value_symmetry(std_type: str) -> None:
+    """Exercise distinct model inputs, normalization and loading asymmetric weights."""
+    policy = TensorMirrorSpec([1, 0, 2], [-1, -1, -1])
+    priv = TensorMirrorSpec([1, 0])
+    action = TensorMirrorSpec([1, 0, 2], [-1, -1, 1])
+
+    class Env:
+        def compile_symmetry(self) -> tuple[dict[str, TensorMirrorSpec], TensorMirrorSpec]:
+            return {"policy": policy, "priv": priv}, action
+
+    obs = TensorDict({"policy": torch.randn(4, 3) + 2, "priv": torch.randn(4, 2)}, batch_size=[4])
+    mirrored = TensorDict({"policy": policy(obs["policy"]), "priv": priv(obs["priv"])}, batch_size=[4])
+    groups = {"actor": ["policy"], "critic": ["priv", "policy"]}
+    actor = _make_actor(
+        obs,
+        groups,
+        3,
+        obs_normalization=True,
+        distribution_cfg={"class_name": "GaussianDistribution", "std_type": std_type},
+    )
+    critic = _make_critic(obs, groups, obs_normalization=True, layer_norm="pre_activation")
+    storage = RolloutStorage("rl", 4, 2, obs, [3])
+    ppo = PPO(actor, critic, storage, symmetry_cfg=dict(env=Env(), method="weight_projection"))
+    assert not ppo._use_symmetry_augmentation
+
+    def check_symmetry() -> None:
+        torch.testing.assert_close(actor(mirrored), action(actor(obs)))
+        torch.testing.assert_close(critic(mirrored), critic(obs))
+        actor(obs, stochastic_output=True)
+        torch.testing.assert_close(actor.output_std, actor.output_std[:, action.index])
+
+    check_symmetry()
+    with torch.inference_mode():
+        for _ in range(2):
+            ppo.act(obs)
+            ppo.process_env_step(obs, torch.randn(4), torch.zeros(4), {})
+        ppo.compute_returns(obs)
+    ppo.update()
+    check_symmetry()
+    both = torch.cat([obs, mirrored])
+    for model in (actor, critic):
+        norm = model.latent_adapter.obs_normalizer
+        expected = torch.cat([both[key] for key in model.obs_groups], dim=1)
+        torch.testing.assert_close(norm.mean, expected.mean(0))
+        torch.testing.assert_close(norm.std, expected.std(0, unbiased=False))
+
+    saved = copy.deepcopy(ppo.save())
+    for role in ("actor", "critic"):
+        state = saved[f"{role}_state_dict"]
+        state["head.0.weight"].normal_()
+        state["latent_adapter.obs_normalizer._mean"].normal_()
+    ppo.load(saved, None, strict=True)
+    check_symmetry()
 
 
 def test_muon_adamw_weight_decay_is_forwarded() -> None:
@@ -694,8 +758,9 @@ def test_ppo_graph_replay_and_resume(optimizer: str, mixed_precision: bool, fuse
         schedule="adaptive",
         use_mixed_precision=mixed_precision,
         use_cuda_graph=True,
-        symmetry_augmentation=True,
-        symmetry_cfg=dict(env=DuplicateEnv(), log_mirror_loss=True, mirror_loss_log_interval=6),
+        symmetry_cfg=dict(
+            env=DuplicateEnv(), method="symmetry_augmentation", log_mirror_loss=True, mirror_loss_log_interval=6
+        ),
     )
     if mixed_precision and not fused:
         options["use_fused_ppo_loss"] = False

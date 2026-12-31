@@ -58,7 +58,7 @@ Main responsibilities of `PPO`:
 - optionally runs the forward pass and loss computation in bfloat16 mixed precision
 - optionally adapts the learning rate based on KL divergence
 - reports policy KL, PPO clip fraction, and critic explained variance
-- optionally integrates symmetry augmentation / mirror loss through `symmetry_cfg`
+- supports symmetry augmentation, weight projection and mirror loss through [`symmetry_cfg`](../adaptor/isaaclab/README.md#ppo-symmetry)
 - supports multi-GPU gradient averaging through `reduce_parameters()`
 - keeps `class_name` and other constructor keys in the original training config so loggers can record them
 
@@ -86,8 +86,9 @@ runner.learn(cfg.max_iterations)
   The actor updates every `policy_frequency` critic steps. Set `auto_alpha=False` for a fixed temperature.
 - `n_steps` sets the return horizon. Returns stop at the first episode boundary. For infinite-horizon
   tasks on IsaacLab versions with `env_cfg.compute_final_obs`, set it to `True` before creating the
-  environment. The wrapper converts `final_obs` into `time_outs_obs`. Active Adaptation supplies this
-  observation from its pre-reset transition. A timeout without a snapshot gets a reward-only final target.
+  environment. The wrapper converts `final_obs` into `time_outs_obs`. A timeout without a snapshot gets
+  a reward-only final target. The [Active Adaptation adaptor](../adaptor/active_adaptation/README.md)
+  is **deprecated and unverified**. It reads this observation from the pre-reset transition.
 - The actor uses finite Box bounds and wrapper clipping in environment action units. Unbounded dimensions
   default to `[-1, 1]`. To use task-specific limits, set `cfg.actor.distribution_cfg.action_low` and
   `action_high` to scalars or lists in action order. Inference and ONNX apply the same bounds.
@@ -154,8 +155,8 @@ Set `bc_loss="mse"` (default coefficient 1.0) or `bc_loss="nll"` (default 0.05).
 **Prior archive.** Pass a trusted `.pt` file produced by Active Adaptation's `scripts/rollout.py` or
 its relabel stage. Format version 1 stores a `stacked` TensorDict with batch dimensions
 `[time, environment]`. Observation group names, feature order and action units must match the live task.
-The loader reads the action and reward keys selected by the Active Adaptation wrapper. With a generic
-VecEnv it reads `action` and sums the components of `next/reward`, including grouped rewards.
+With a generic `VecEnv`, the loader reads `action` and sums the components of `next/reward`, including
+grouped rewards. The deprecated and unverified Active Adaptation wrapper supplies its own key selection.
 Full archives use the recorded pre-reset `next` observations at timeouts. Compact archives use
 adjacent rows within each environment, omit the final row as a transition, and stop bootstrapping at
 resets. Both forms honor per-step discounts. Training samples the prior on CPU and transfers minibatches

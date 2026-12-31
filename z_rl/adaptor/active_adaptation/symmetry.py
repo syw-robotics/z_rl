@@ -15,7 +15,10 @@ from z_rl.extensions import TensorMirrorSpec, augment_mirrored_tensor
 
 
 class ActiveAdaptationSymmetryCompiler:
-    """Cache AA observation-group and action transforms as signed permutations."""
+    """Cache AA observation-group and action transforms as signed permutations.
+
+    This adaptor is deprecated and unverified. Tests use mocks only.
+    """
 
     def __init__(self, env: Any) -> None:
         """Compile transforms from an initialized AA vector-environment wrapper."""

@@ -9,6 +9,10 @@ from __future__ import annotations
 import torch
 from abc import ABC, abstractmethod
 from tensordict import TensorDict
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from z_rl.extensions import TensorMirrorSpec
 
 
 class VecEnv(ABC):
@@ -95,8 +99,8 @@ class VecEnv(ABC):
         """
         raise NotImplementedError
 
-    def compile_symmetry(self) -> None:
-        """Compile environment-owned symmetry transforms before training uses them."""
+    def compile_symmetry(self) -> tuple[dict[str, TensorMirrorSpec], TensorMirrorSpec]:
+        """Return the compiled observation group and action mirror transforms."""
         raise NotImplementedError(f"{type(self).__name__} does not support symmetry transforms.")
 
     def augment_symmetry(

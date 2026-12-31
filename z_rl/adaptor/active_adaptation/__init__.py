@@ -5,7 +5,7 @@
 
 """Adapters for using Active Adaptation environments with Z-RL.
 
-NOTE: no real AA/sim tests yet. ``tests/adaptor/`` is fake-env only.
+This adaptor is deprecated and unverified. Tests use mocks only.
 """
 
 from .env_factory import make_active_adaptation_env

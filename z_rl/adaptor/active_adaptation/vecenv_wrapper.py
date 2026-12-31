@@ -5,7 +5,7 @@
 
 """Z-RL vector-environment wrapper for Active Adaptation environments.
 
-NOTE: no real AA/sim tests yet. ``tests/adaptor/`` is fake-env only.
+This adaptor is deprecated and unverified. Tests use mocks only.
 """
 
 from __future__ import annotations
@@ -17,12 +17,13 @@ from tensordict import TensorDict, TensorDictBase
 from typing import Any, Literal
 
 from z_rl.env import VecEnv
+from z_rl.extensions import TensorMirrorSpec
 
 
 class ActiveAdaptationVecEnvWrapper(VecEnv):
     """Adapt an AA TorchRL environment to the Z-RL ``VecEnv`` protocol.
 
-    NOTE: no real AA/sim tests yet. ``tests/adaptor/`` is fake-env only.
+    This adaptor is deprecated and unverified. Tests use mocks only.
 
     The wrapper owns the current TorchRL carry. Z-RL supplies only a flat action
     tensor, while the wrapper returns reset-aware observations and extracts the
@@ -149,12 +150,13 @@ class ActiveAdaptationVecEnvWrapper(VecEnv):
         dones = done_mask.to(dtype=torch.long)
         return observations, rewards, dones, extras
 
-    def compile_symmetry(self) -> None:
+    def compile_symmetry(self) -> tuple[dict[str, TensorMirrorSpec], TensorMirrorSpec]:
         """Compile selected AA observation-group and action symmetry transforms."""
         if self._symmetry_compiler is None:
             from .symmetry import ActiveAdaptationSymmetryCompiler
 
             self._symmetry_compiler = ActiveAdaptationSymmetryCompiler(self)
+        return self._symmetry_compiler.obs_specs, self._symmetry_compiler.action_spec
 
     def augment_symmetry(
         self,

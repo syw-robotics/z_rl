@@ -3,7 +3,7 @@ import torch
 from tensordict import TensorDict
 from torch import nn
 from z_rl.algorithms.shac import SHAC
-from z_rl.env import ModelEnvTask
+from z_rl.env import DifferentiableEnv
 
 
 class Actor(nn.Module):
@@ -29,57 +29,60 @@ class Dynamics(nn.Module):
         super().__init__()
         self.gain = nn.Parameter(torch.tensor(0.5))
 
-    def step(self, state, action, wm_context):
+    def step(self, state, action, context):
         return state + action * self.gain
 
 
-class Task(ModelEnvTask):
+class Task(DifferentiableEnv):
     num_joints = 1
     context_dim = 1
     num_frames = 100
     max_episode_length = 100
 
-    def observations(self, state, previous_action, wm_context, goal):
+    def observations(self, state, previous_action, context, goal):
         return TensorDict(dict(policy=state), batch_size=state.shape[:-1])
 
-    def prepare_rollout(self, start, commands):
-        obs = self.observations(start["state"], start["previous_action"], start["wm_context"], commands[0])
-        return obs, commands
+    def prepare(self, start, horizon):
+        frame = start["frame"]
+        end = start.get("frame_end", self.num_frames)
+        offsets = torch.arange(horizon + 1)[:, None]
+        commands = (frame + offsets).clamp_max(end - 1)
+        truncated = (commands[:-1] >= end - 1) | (start["episode_step"] + offsets[1:] >= self.max_episode_length)
+        obs = self.observations(start["state"], start["previous_action"], start["context"], commands[0])
+        return obs, commands, truncated
 
-    def dynamics_action(self, action, goal):
-        return action
+    def observe(self, state, action, command, context, obs):
+        return self.observations(state, action, context, command)
 
-    def next_policy_observations(self, obs, state, action, wm_context, goal, policy_goal):
-        return self.observations(state, action, wm_context, goal)
-
-    def evaluate_rollout(self, states, anchors, actions, wm_context, commands, policy_goals):
-        observations = self.observations(states, actions, wm_context, commands)
+    def evaluate(self, traj):
+        states, actions, context, commands = traj.states, traj.actions, traj.context, traj.commands
+        observations = self.observations(states, actions, context, commands)
         zeros = torch.zeros_like(commands[:-1], dtype=torch.float32)
         return observations, zeros, zeros
 
 
-def test_model_env_task_is_abstract_module_base_class():
-    class IncompleteTask(ModelEnvTask):
-        def prepare_rollout(self, start, commands):
-            return TensorDict(dict(policy=start["state"]), batch_size=start["state"].shape[:-1]), commands
+def test_differentiable_env_is_abstract_module_base_class():
+    class IncompleteTask(DifferentiableEnv):
+        def prepare(self, start, horizon):
+            raise NotImplementedError
 
     with pytest.raises(TypeError):
         IncompleteTask()
 
     task = Task()
     assert isinstance(task, nn.Module)
-    assert task.capture_config() == (1, 1, 100)
-    assert task.metadata == {}
+    action = torch.ones(2, 1)
+    assert task.control(action, torch.zeros(2)) is action
 
 
 def test_actor_gradient_flows_through_frozen_model_and_critic_bootstrap():
     actor, wm, critic = Actor(), Dynamics(), Critic()
-    alg = SHAC(actor, critic, wm, Task(), horizon=3, actor_learning_rate=0.01, critic_epochs=0)
+    alg = SHAC(actor, critic, Task(wm), horizon=3, actor_learning_rate=0.01, critic_epochs=0)
     assert alg.learning_rate == 0.01
     start = dict(
         state=torch.zeros(8, 1),
         previous_action=torch.zeros(8, 1),
-        wm_context=torch.zeros(8, 1),
+        context=torch.zeros(8, 1),
         frame=torch.zeros(8, dtype=torch.long),
         episode_step=torch.zeros(8, dtype=torch.long),
     )
@@ -98,19 +101,19 @@ def test_bf16_networks_with_fp32_returns_and_gradients(monkeypatch):
             return output
 
     class LinearDynamics(nn.Linear):
-        def step(self, state, action, wm_context):
+        def step(self, state, action, context):
             delta = self(action)
             assert delta.dtype == torch.bfloat16
             return state + delta
 
     class RewardTask(Task):
-        def evaluate_rollout(self, states, anchors, actions, wm_context, commands, policy_goals):
-            obs = self.observations(states, actions, wm_context, commands)
-            reward = actions[1:].squeeze(-1)
+        def evaluate(self, traj):
+            obs = self.observations(traj.states, traj.actions, traj.context, traj.commands)
+            reward = traj.actions[1:].squeeze(-1)
             return obs, reward, reward.sigmoid()
 
     actor, critic, dynamics = Network(1, 1), Network(1, 1), LinearDynamics(1, 1)
-    alg = SHAC(actor, critic, dynamics, RewardTask(), horizon=3, critic_epochs=1, critic_minibatches=2)
+    alg = SHAC(actor, critic, RewardTask(dynamics), horizon=3, critic_epochs=1, critic_minibatches=2)
     orig_lerp = torch.lerp
     lerp_dtypes = []
 
@@ -120,7 +123,7 @@ def test_bf16_networks_with_fp32_returns_and_gradients(monkeypatch):
         return out
 
     monkeypatch.setattr(torch, "lerp", checked_lerp)
-    metrics = alg.update(dict(state=torch.ones(4, 1), previous_action=torch.zeros(4, 1), wm_context=torch.zeros(4, 1),
+    metrics = alg.update(dict(state=torch.ones(4, 1), previous_action=torch.zeros(4, 1), context=torch.zeros(4, 1),
                               frame=torch.zeros(4, dtype=torch.long), episode_step=torch.zeros(4, dtype=torch.long)))
 
     assert lerp_dtypes and all(dtype == torch.float32 for dtype in lerp_dtypes)
@@ -164,16 +167,16 @@ def test_gae_returns_bootstrap_time_limit_but_not_failure():
     obs_seq = TensorDict(dict(policy=values[..., None]), batch_size=values.shape)
     truncated = torch.tensor([[False, False], [False, False]])
 
-    alg = SHAC(Actor(), Critic(), Dynamics(), Task(), horizon=2, gamma=0.9, lam=1.0, critic_epochs=0)
+    alg = SHAC(Actor(), Critic(), Task(Dynamics()), horizon=2, gamma=0.9, lam=1.0, critic_epochs=0)
     targets = _capture_critic_targets(alg, obs_seq, rewards, dones, truncated)
     torch.testing.assert_close(targets, torch.tensor([[2.8, 10.9], [2.0, 11.0]]))
 
 
 def test_actor_gradient_through_rewards_soft_termination_and_mixed_bootstrap():
     class SoftTask(Task):
-        def evaluate_rollout(self, states, anchors, actions, wm_context, commands, policy_goals):
-            obs = self.observations(states, actions, wm_context, commands)
-            reward = actions[1:].squeeze(-1)
+        def evaluate(self, traj):
+            obs = self.observations(traj.states, traj.actions, traj.context, traj.commands)
+            reward = traj.actions[1:].squeeze(-1)
             return obs, reward, reward.sigmoid()
 
     actor = Actor()
@@ -183,9 +186,9 @@ def test_actor_gradient_through_rewards_soft_termination_and_mixed_bootstrap():
     two_steps = a + survive * a + survive.square() * (1 + a)
     expected_grad, = torch.autograd.grad(-(one_step + two_steps) / 2, a)
 
-    alg = SHAC(actor, Critic(), Dynamics(), SoftTask(), horizon=2, gamma=1.0, critic_epochs=0,
+    alg = SHAC(actor, Critic(), SoftTask(Dynamics()), horizon=2, gamma=1.0, critic_epochs=0,
                max_grad_norm=10, max_grad_value=None)
-    metrics = alg.update(dict(state=torch.ones(2, 1), previous_action=torch.zeros(2, 1), wm_context=torch.zeros(2, 1),
+    metrics = alg.update(dict(state=torch.ones(2, 1), previous_action=torch.zeros(2, 1), context=torch.zeros(2, 1),
                               frame=torch.zeros(2, dtype=torch.long), frame_end=torch.tensor([1, 10]),
                               episode_step=torch.zeros(2, dtype=torch.long)))
     torch.testing.assert_close(actor.action.grad, expected_grad)
@@ -200,14 +203,15 @@ def test_mixed_clip_ends_bootstrap_once_and_never_advance_into_other_clips():
             super().__init__()
             self.frames = None
 
-        def evaluate_rollout(self, states, anchors, actions, wm_context, commands, policy_goals):
-            self.frames = commands[:-1].clone()
-            return super().evaluate_rollout(states, anchors, actions, wm_context, commands, policy_goals)
+        def evaluate(self, traj):
+            self.frames = traj.commands[:-1].clone()
+            return super().evaluate(traj)
 
     task = RecordingTask()
-    alg = SHAC(Actor(), Critic(), Dynamics(), task, horizon=4, gamma=1.0, critic_epochs=0)
+    task.dynamics = Dynamics()
+    alg = SHAC(Actor(), Critic(), task, horizon=4, gamma=1.0, critic_epochs=0)
     result = alg.update(dict(
-        state=torch.zeros(2, 1), previous_action=torch.zeros(2, 1), wm_context=torch.zeros(2, 1),
+        state=torch.zeros(2, 1), previous_action=torch.zeros(2, 1), context=torch.zeros(2, 1),
         frame=torch.tensor([0, 5]), frame_end=torch.tensor([1, 8]), episode_step=torch.zeros(2, dtype=torch.long),
     ))
     # First seed has one remaining transition, second has three; bootstrap exactly once.
@@ -222,7 +226,7 @@ def test_gae_returns_separates_failure_timeout_and_soft_termination():
     truncated = torch.tensor([[False, True, False], [True, False, False]])
     obs_seq = TensorDict(dict(policy=values[..., None]), batch_size=values.shape)
 
-    alg = SHAC(Actor(), Critic(), Dynamics(), Task(), horizon=2, gamma=0.5, lam=0.5, critic_epochs=0)
+    alg = SHAC(Actor(), Critic(), Task(Dynamics()), horizon=2, gamma=0.5, lam=0.5, critic_epochs=0)
     targets = _capture_critic_targets(alg, obs_seq, rewards, dones, truncated)
     torch.testing.assert_close(targets, torch.tensor([[2.5, 3., 3.25], [2., 6., 5.]]))
 
@@ -231,15 +235,16 @@ def test_shac_evaluates_once_with_the_correct_transition_anchors():
     evaluated = []
 
     class BatchTask(Task):
-        def evaluate_rollout(self, states, anchors, actions, wm_context, commands, policy_goals):
+        def evaluate(self, traj):
+            states, anchors, actions = traj.states, traj.anchors, traj.actions
             evaluated.append((states, anchors, actions))
-            observations = self.observations(states, actions, wm_context, commands)
+            observations = self.observations(states, actions, traj.context, traj.commands)
             rewards = (states[1:] - anchors).squeeze(-1)
             return observations, rewards, torch.zeros_like(rewards)
 
-    alg = SHAC(Actor(), Critic(), Dynamics(), BatchTask(), horizon=3, gamma=1.0, critic_epochs=0)
+    alg = SHAC(Actor(), Critic(), BatchTask(Dynamics()), horizon=3, gamma=1.0, critic_epochs=0)
     result = alg.update(dict(
-        state=torch.zeros(2, 1), previous_action=torch.ones(2, 1), wm_context=torch.zeros(2, 1),
+        state=torch.zeros(2, 1), previous_action=torch.ones(2, 1), context=torch.zeros(2, 1),
         frame=torch.tensor([0, 3]), frame_end=torch.tensor([1, 6]), episode_step=torch.zeros(2, dtype=torch.long),
     ))
     (states, anchors, actions), = evaluated
@@ -253,19 +258,17 @@ def test_shac_uses_task_rollout_schedule_override():
     seen = []
 
     class ScheduledTask(Task):
-        def rollout_schedule(self, start, horizon):
+        def prepare(self, start, horizon):
             commands = torch.tensor([[10, 20], [9, 18], [8, 16], [7, 14]])
-            return commands, torch.tensor([[True, False], [False, True], [False, False]])
-
-        def next_policy_observations(self, obs, state, action, wm_context, goal, policy_goal):
-            seen.append(goal.tolist())
-            return super().next_policy_observations(obs, state, action, wm_context, goal, policy_goal)
-
-        def prepare_rollout(self, start, commands):
             seen.append(commands[0].tolist())
-            return super().prepare_rollout(start, commands)
+            obs = self.observations(start["state"], start["previous_action"], start["context"], commands[0])
+            return obs, commands, torch.tensor([[True, False], [False, True], [False, False]])
 
-    alg = SHAC(Actor(), Critic(), Dynamics(), ScheduledTask(), horizon=3, gamma=1.0, critic_epochs=0)
-    result = alg.update(dict(state=torch.zeros(2, 1), previous_action=torch.zeros(2, 1), wm_context=torch.zeros(2, 1)))
+        def observe(self, state, action, command, context, obs):
+            seen.append(command.tolist())
+            return super().observe(state, action, command, context, obs)
+
+    alg = SHAC(Actor(), Critic(), ScheduledTask(Dynamics()), horizon=3, gamma=1.0, critic_epochs=0)
+    result = alg.update(dict(state=torch.zeros(2, 1), previous_action=torch.zeros(2, 1), context=torch.zeros(2, 1)))
     assert seen == [[10, 20], [9, 18], [8, 16], [7, 14]]
     torch.testing.assert_close(result["actor"], torch.tensor(-0.075))

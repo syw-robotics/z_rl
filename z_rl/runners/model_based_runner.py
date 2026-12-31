@@ -18,8 +18,7 @@ import torch
 from copy import deepcopy
 from tensordict import TensorDict
 
-from z_rl.env import VecEnv
-from z_rl.models.construction import build_model, init_head_weights
+from z_rl.runners.differentiable_runner import DifferentiableRunner
 from z_rl.storage.window_replay import WindowReplayBuffer
 from z_rl.utils import resolve_class
 from z_rl.utils.cuda_graph import (
@@ -30,63 +29,17 @@ from z_rl.utils.cuda_graph import (
     make_capturable,
     set_learning_rate,
 )
-from z_rl.utils.logger import Logger
-from z_rl.utils.onnx_export import export_to_onnx
 from z_rl.utils.opt import build_optimizer
 
 
-class ModelBasedRunner:
+class ModelBasedRunner(DifferentiableRunner):
     """Collect real transitions, fit a world model, then update the policy in imagination."""
-
-    def __init__(self, env: VecEnv, train_cfg: dict, log_dir: str | None = None, device: str = "cpu") -> None:
-        """Construct the actor, and the training stack when a log directory is given."""
-        self.env = env
-        self.cfg = train_cfg
-        self.device = device
-        self.current_learning_iteration = 0
-        self.sim_steps = 0
-        self.world_model_updates = 0
-        self.actor_updates = 0
-        self.checkpoint_infos: dict = {}
-
-        # Playing and exporting only need the actor.
-        obs = env.get_observations().to(device)
-        self.actor = self._build_model(obs, "actor", env.num_actions)
-        self.training = log_dir is not None
-        self.actor_ema = None
-        self.logger = Logger(
-            log_dir=log_dir,
-            cfg=train_cfg,
-            env_cfg=env.cfg,
-            num_envs=env.num_envs,
-            is_distributed=False,
-            gpu_world_size=1,
-            gpu_global_rank=0,
-            device=device,
-        )
-
-        if not self.training:
-            return
-        if torch.device(device).type != "cuda":
-            raise ValueError("ModelBasedRunner requires a CUDA training device")
-        if int(os.environ.get("WORLD_SIZE", "1")) > 1:
-            raise ValueError("ModelBasedRunner currently supports one training process")
-
-        # The critic and its simulator batch both include the dynamics context.
-        obs = obs.set("wm_context", env.unwrapped.wm_context.to(device))
-        self._build_training_stack(obs)
-        self._configure_capture()
-
-    def _build_model(self, obs: TensorDict, role: str, output_dim: int) -> torch.nn.Module:
-        cfg = self.cfg[role]
-        if role == "actor" and cfg.get("distribution_cfg") is not None:
-            raise ValueError("ModelBasedRunner requires a deterministic actor for now (distribution_cfg=None)")
-        model = build_model(cfg, obs, self.cfg["obs_groups"], role, output_dim, self.env, self.device)
-        init_head_weights(model, cfg, role)
-        return model
 
     def _build_training_stack(self, obs: TensorDict) -> None:
         """Build the critic, world model, replay buffer, and imagination algorithm."""
+        self.world_model_updates = 0
+        self.actor_updates = 0
+        obs = obs.set("wm_context", self.env.unwrapped.wm_context.to(self.device))
         cfg = self.cfg
         # if actor updates with ema
         self.actor_ema_decay = cfg.get("actor_ema_decay", 0.0)
@@ -98,6 +51,7 @@ class ModelBasedRunner:
         self.task = self.env.unwrapped.task.to(self.device)
         # build world model
         self._build_world_model()
+        self.task.dynamics = self.world_model
 
         # build replay buffer
         capacity = cfg["replay_buffer_steps"]
@@ -118,7 +72,8 @@ class ModelBasedRunner:
 
         # build algorithm: shac
         algorithm_class, kwargs = resolve_class(cfg["algorithm"])
-        self.alg = algorithm_class(self.actor, self.critic, self.world_model, self.task, **kwargs)
+        self.alg = algorithm_class(self.actor, self.critic, self.task, **kwargs)
+        self._configure_capture()
 
     def _build_world_model(self) -> None:
         """Build the dynamics model and, when trainable, the optimizer used to train it."""
@@ -175,7 +130,7 @@ class ModelBasedRunner:
                 config=lambda: graph_config([self.world_model], [self.wm_optimizer]),
             )
 
-        modules = (self.actor, self.critic, self.world_model, self.task)
+        modules = (self.actor, self.critic, self.task)
         self.policy_graphed_update = GraphedUpdate(
             self.alg.update,
             state=lambda: graph_state(modules, self._policy_optimizers),
@@ -270,6 +225,7 @@ class ModelBasedRunner:
             # 3. Update the actor and critic. Frozen models skip warmup.
             if not self.wm_trainable or iteration >= self.cfg["model_warmup_iterations"]:
                 starts = self.replay_buffer.sample_starts(self.cfg["imagination_batch_size"])
+                starts["context"] = starts.pop("wm_context")
                 metrics.update(self.policy_graphed_update(starts))
                 self.actor_updates += 1
                 if self.actor_ema is not None:
@@ -381,35 +337,3 @@ class ModelBasedRunner:
         """Reject a dynamics checkpoint whose task definition does not match this environment."""
         if checkpoint.get("task_metadata", {}) != getattr(self.task, "metadata", {}):
             raise ValueError("World-model task metadata differs (asset, state/context convention or control period)")
-
-    def _inference_actor(self) -> torch.nn.Module:
-        return self.actor_ema if self.actor_ema is not None else self.actor
-
-    def get_inference_policy(self, device: str | None = None) -> torch.nn.Module:
-        """Return the exported policy on the requested device."""
-        return self._inference_actor().eval().to(device or self.device)
-
-    def add_git_repo_to_log(self, repo_file_path: str) -> None:
-        """Register a repository path whose git status should be logged."""
-        self.logger.git_status_repos.append(repo_file_path)
-
-    def export_policy_to_onnx(self, path: str, filename: str = "policy.onnx", verbose: bool = False) -> None:
-        """Export the inference actor to an ONNX file."""
-        model = self._inference_actor().as_onnx(verbose=verbose).cpu().eval()
-        os.makedirs(path, exist_ok=True)
-        export_to_onnx(
-            model,
-            model.get_dummy_inputs(),
-            os.path.join(path, filename),
-            export_params=True,
-            opset_version=18,
-            verbose=verbose,
-            input_names=model.input_names,
-            output_names=model.output_names,
-        )
-
-    def export_policy_to_jit(self, path: str, filename: str = "policy.pt") -> None:
-        """Export the inference actor to a traced TorchScript file."""
-        model = self._inference_actor().as_onnx(verbose=False).cpu().eval()
-        os.makedirs(path, exist_ok=True)
-        torch.jit.trace(model, model.get_dummy_inputs()).save(os.path.join(path, filename))

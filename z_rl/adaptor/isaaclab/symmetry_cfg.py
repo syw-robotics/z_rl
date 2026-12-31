@@ -3,28 +3,26 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
+from __future__ import annotations
+
+from typing import Literal
+
 from isaaclab.utils import configclass
 
 
 @configclass
 class ZRlSymmetryCfg:
-    """Optional mirror-loss and diagnostic settings for symmetry-aware training.
+    """PPO symmetry settings. Set the entire symmetry_cfg to None to disable symmetry."""
 
-    Rollout data augmentation is controlled exclusively by
-    :attr:`ZRlPpoAlgorithmCfg.symmetry_augmentation`. Observation and action transforms are declared by the
-    environment and compiled by its z_rl adaptor.
+    method: Literal["symmetry_augmentation", "weight_projection"] | None = None
+    """Append mirrored minibatch samples or project both MLPs after each optimizer step.
 
-    When :meth:`use_mirror_loss` is True, the :meth:`mirror_loss_coeff` is used to weight the
-    symmetry-mirror loss. This loss is directly added to the agent's loss function.
-
-    :meth:`log_mirror_loss` independently enables a low-frequency detached diagnostic. When both switches are
-    False, this config adds no mirror-loss or metric-forward computation.
-
-    For more information, please check the work from :cite:`mittal2024symmetry`.
+    Leave unset for mirror loss or diagnostics alone. Weight projection requires a Gaussian
+    actor and a scalar critic with signed permutation specs supplied by the environment.
     """
 
     use_mirror_loss: bool = False
-    """Whether to use the symmetry-augmentation loss. Defaults to False."""
+    """Optimize the actor mirror loss. Incompatible with weight projection."""
 
     log_mirror_loss: bool = False
     """Whether to compute a detached mirror-loss diagnostic when mirror loss is disabled. Defaults to False."""

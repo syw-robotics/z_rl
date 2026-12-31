@@ -356,15 +356,11 @@ def test_current_z_rl_ppo_runner_trains_with_aa_symmetry() -> None:
         reward_keys=("loco",),
     )
     train_cfg = _train_config()
-    train_cfg["algorithm"].update(
-        {
-            "symmetry_augmentation": True,
-            "symmetry_cfg": {
-                "use_mirror_loss": True,
-                "mirror_loss_coeff": 0.1,
-            },
-        }
-    )
+    train_cfg["algorithm"]["symmetry_cfg"] = {
+        "method": "symmetry_augmentation",
+        "use_mirror_loss": True,
+        "mirror_loss_coeff": 0.1,
+    }
 
     runner = OnPolicyRunner(env, train_cfg, log_dir=None, device="cpu")
     runner.learn(num_learning_iterations=1)

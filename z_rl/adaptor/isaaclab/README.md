@@ -7,7 +7,7 @@ It currently provides:
 - `ZRlVecEnvWrapper`: converts IsaacLab env outputs to `z_rl.env.VecEnv`
 - `ZRlBaseRunnerCfg` / `ZRlOnPolicyRunnerCfg` and related config classes in `rl_cfg.py`
 - `ZRlDistillationRunnerCfg` and distillation algorithm config in `distillation_cfg.py`
-- `ZRlSymmetryCfg` for symmetry augmentation settings
+- `ZRlSymmetryCfg` for PPO symmetry settings
 - `export_policy_as_onnx()` for policy export
 
 ## Quick start
@@ -62,6 +62,22 @@ uses its layout for time slicing and symmetry. Keep the training layout when loa
 For environments that return term dictionaries (`concatenate_terms=False`), the wrapper
 concatenates the terms in term order. Use the observation group settings above for frame order.
 
+## PPO symmetry
+
+Set `algorithm.symmetry_cfg` to `None` to disable symmetry.
+`ZRlSymmetryCfg(method="symmetry_augmentation")` appends a mirrored copy to each
+minibatch for both actor and critic.
+
+`ZRlSymmetryCfg(method="weight_projection")` keeps the original minibatch size. Each optimizer
+step projects the actor onto a mirror-equivariant policy and the critic onto a mirror-invariant
+value function. This requires two plain `MLPModel` networks and a `GaussianDistribution` actor.
+Both observation normalizers and the actor's exploration scale follow the same symmetry.
+Loading a checkpoint with this method projects its weights and normalization statistics.
+
+Both methods use the environment's observation and action mappings. Use `log_mirror_loss=True`
+for periodic actor diagnostics. Leave `method` unset to use mirror loss or diagnostics alone.
+The trainable mirror loss can also run with symmetry augmentation.
+
 ## Time slicing with cached selectors
 
 The wrapper can precompute efficient selectors for compatible groups:
@@ -99,5 +115,5 @@ These properties are useful when model code needs to know how a flattened vector
 - `vecenv_wrapper.py`: core IsaacLab-to-Z-RL environment wrapper
 - `rl_cfg.py`: training runner, algorithm, and model config classes
 - `distillation_cfg.py`: distillation-specific runner and algorithm configs
-- `symmetry_cfg.py`: symmetry augmentation config
+- `symmetry_cfg.py`: PPO symmetry config
 - `exporter.py`: ONNX export helpers

@@ -15,7 +15,7 @@ from tensordict import TensorDict
 from collections import defaultdict
 
 from z_rl.env import VecEnv
-from z_rl.extensions import Symmetry, resolve_symmetry_config
+from z_rl.extensions import Symmetry, SymmetryProjection, TensorMirrorSpec, resolve_symmetry_config
 from z_rl.models import MLPModel
 from z_rl.models.construction import build_model, init_cnn_weights, init_head_weights
 from z_rl.modules import GaussianDistribution
@@ -73,7 +73,6 @@ class PPO:
         use_mixed_precision: bool = False,
         device: str = "cpu",
         # Symmetry parameters
-        symmetry_augmentation: bool = False,
         symmetry_cfg: dict | None = None,
         # Distributed training parameters
         multi_gpu_cfg: dict | None = None,
@@ -112,17 +111,13 @@ class PPO:
         self.grad_reduce_bucket_mb = grad_reduce_bucket_mb
 
         # Symmetry extension
-        if symmetry_augmentation and symmetry_cfg is None:
-            raise ValueError("symmetry_augmentation requires an environment-backed symmetry config.")
         if symmetry_cfg is not None and recurrent:
             raise ValueError(
-                "Symmetry augmentation is not supported for recurrent policies: "
+                "Symmetry is not supported for recurrent policies: "
                 "the hidden state has no explicit symmetry transform."
             )
-        self.symmetry = (
-            Symmetry(batch_is_augmented=symmetry_augmentation, **symmetry_cfg) if symmetry_cfg is not None else None
-        )
-        self._use_symmetry_augmentation = symmetry_augmentation
+        self.symmetry = Symmetry(**symmetry_cfg) if symmetry_cfg is not None else None
+        self._use_symmetry_augmentation = self.symmetry is not None and self.symmetry.method == "symmetry_augmentation"
         self._use_mirror_loss = False
         self._mirror_loss_log_interval = None
         if self.symmetry is not None:
@@ -138,6 +133,15 @@ class PPO:
         # Keep the unwrapped modules for stable checkpoint keys and policy export.
         self._raw_actor = self.actor
         self._raw_critic = self.critic
+
+        self.symmetry_projection = None
+        if self.symmetry is not None and self.symmetry.method == "weight_projection":
+            obs_specs, action_spec = self.symmetry.specs
+            self.symmetry_projection = SymmetryProjection(
+                self.actor, self.critic, obs_specs, action_spec, self._projection_target(obs_specs)
+            )
+            self.symmetry_projection.project_parameters_()
+            self.symmetry_projection.project_normalizers_()
 
         self.optimizer = build_optimizer(
             [self.actor, self.critic],
@@ -183,6 +187,10 @@ class PPO:
         self.actor_forward_context = None
         self._update_iteration = 0
         self._update_graph = PPOGraph(self, use_fused_ppo_loss) if use_cuda_graph else None
+
+    def _projection_target(self, obs_specs: dict[str, TensorMirrorSpec]) -> TensorMirrorSpec | None:
+        """Optional reflection for supervised features at the start of the actor latent."""
+        return None
 
     def act(self, obs: TensorDict) -> torch.Tensor:
         """Sample actions and store transition data."""
@@ -270,6 +278,8 @@ class PPO:
         obs = self.storage.observations.flatten(0, 1)
         self.actor.update_normalization(obs)
         self.critic.update_normalization(obs)
+        if self.symmetry_projection is not None:
+            self.symmetry_projection.project_normalizers_()
 
         # Clear the storage
         self.storage.clear()
@@ -457,6 +467,8 @@ class PPO:
             list(self.actor.parameters()) + list(self.critic.parameters()), self.max_grad_norm
         )
         self.optimizer.step()
+        if self.symmetry_projection is not None:
+            self.symmetry_projection.project_parameters_()
 
     def train_mode(self) -> None:
         """Set train mode for learnable models."""
@@ -501,6 +513,9 @@ class PPO:
             self._raw_actor.load_state_dict(loaded_dict["actor_state_dict"], strict=strict)
         if load_cfg.get("critic"):
             self._raw_critic.load_state_dict(loaded_dict["critic_state_dict"], strict=strict)
+        if self.symmetry_projection is not None:
+            self.symmetry_projection.project_parameters_()
+            self.symmetry_projection.project_normalizers_()
         if load_cfg.get("optimizer"):
             self.optimizer.load_state_dict(loaded_dict["optimizer_state_dict"])
             self.learning_rate = float(self.optimizer.param_groups[0]["lr"])

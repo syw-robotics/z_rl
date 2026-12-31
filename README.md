@@ -1,6 +1,8 @@
 # Z-RL
 
-**Z-RL** is a lightweight reinforcement learning infrastructure derived from [RSL-RL](https://github.com/leggedrobotics/rsl_rl), redesigned for faster iteration in robotics projects. Environment adaptors currently support IsaacLab manager-based RL environments and Active Adaptation environments.
+**Z-RL** is a lightweight reinforcement learning infrastructure derived from [RSL-RL](https://github.com/leggedrobotics/rsl_rl), redesigned for faster iteration in robotics projects. Z-RL supports IsaacLab manager-based RL environments.
+
+The Active Adaptation adaptor is **deprecated and unverified**. Its tests use mocks only.
 
 `Z` is the last letter of the alphabet, we hope Z-RL is your **last** time dedicatedly reviewing RL infra code.  
 
@@ -38,7 +40,7 @@ remaining parameters. It requires PyTorch 2.9 or later. Existing configs with
 For detailed module guides, see:
 
 - [IsaacLab adaptor README](z_rl/adaptor/isaaclab/README.md)
-- [Active Adaptation adaptor README](z_rl/adaptor/active_adaptation/README.md)
+- [Active Adaptation adaptor](z_rl/adaptor/active_adaptation/README.md) (deprecated and unverified)
 - [Algorithms README](z_rl/algorithms/README.md)
 - [Models README](z_rl/models/README.md)
 

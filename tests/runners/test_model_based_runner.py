@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from tensordict import TensorDict
-from z_rl.env import ModelEnvTask
+from z_rl.env import DifferentiableEnv
 from z_rl.runners.model_based_runner import ModelBasedRunner
 
 
@@ -28,27 +28,26 @@ class Env:
         return TensorDict(dict(policy=torch.ones(4, 3)), batch_size=[4])
 
 
-class ToyTask(ModelEnvTask):
+class ToyTask(DifferentiableEnv):
     num_joints, context_dim, num_frames, max_episode_length = 2, 1, 20, 5
     metadata = dict(control_dt=0.02, state="toy")
 
     def observations(self, state, previous_action, context, frame):
         return TensorDict(dict(policy=state[..., 13:15], critic=state[..., 13:15]), batch_size=state.shape[:-1])
 
-    def prepare_rollout(self, start, commands):
-        return self.observations(start["state"], start["previous_action"], start["wm_context"], commands[0]), commands
+    def prepare(self, start, horizon):
+        offsets = torch.arange(horizon + 1, device=start["state"].device)[:, None]
+        commands = start["frame"] + offsets
+        obs = self.observations(start["state"], start["previous_action"], start["context"], commands[0])
+        return obs, commands, commands[1:] >= self.max_episode_length
 
-    def dynamics_action(self, action, goal):
-        return action
+    def observe(self, state, action, command, context, obs):
+        return self.observations(state, action, context, command)
 
-    def next_policy_observations(self, obs, state, action, wm_context, goal, policy_goal):
-        return self.observations(state, action, wm_context, goal)
-
-    def evaluate_rollout(self, states, anchors, actions, wm_context, commands, policy_goals):
-        obs = self.observations(states, actions, wm_context, commands).set("wm_context", wm_context)
-        rewards = -(states[1:, :, 13:15] - 0.2).square().sum(-1)
-        dones = torch.zeros_like(commands[:-1], dtype=states.dtype)
-        return obs, rewards, dones
+    def evaluate(self, traj):
+        obs = self.observations(traj.states, traj.actions, traj.context, traj.commands).set("wm_context", traj.context)
+        rewards = -(traj.states[1:, :, 13:15] - 0.2).square().sum(-1)
+        return obs, rewards, torch.zeros_like(rewards)
 
 
 class TrainingEnv(Env):

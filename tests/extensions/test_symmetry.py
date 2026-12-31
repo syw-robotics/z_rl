@@ -15,12 +15,45 @@ import pytest
 
 from z_rl.extensions import (
     Symmetry,
+    SymmetryProjection,
     TensorMirrorSpec,
     augment_mirrored_tensor,
     build_obs_group_mirror_spec,
     resolve_symmetry_config,
 )
+from z_rl.models import MLPModel
+from z_rl.models.variants.group_mlp_encoder_model import GroupMLPEncoderModel
 from z_rl.storage import RolloutStorage
+from z_rl.utils import ObsSelector
+
+
+def test_mirror_selection_preserves_order_and_requires_pairs() -> None:
+    spec = TensorMirrorSpec([1, 0, 2, 3], [-1, -1, 1, -1])
+    selected = ObsSelector(torch.tensor([1, 3, 0]))
+    x = torch.randn(4, 4)
+    torch.testing.assert_close(spec.select(selected)(selected.select(x)), selected.select(spec(x)))
+    with pytest.raises(ValueError, match="not closed"):
+        spec.select(ObsSelector(slice(1, 3)))
+
+
+def test_group_encoder_projection() -> None:
+    specs = {"prop": TensorMirrorSpec([1, 0]), "map": TensorMirrorSpec([0], [-1])}
+    action = TensorMirrorSpec([1, 0], [-1, -1])
+    obs = TensorDict({"prop": torch.randn(4, 2), "map": torch.randn(4, 1)}, batch_size=[4])
+    mirror = TensorDict({k: spec(obs[k]) for k, spec in specs.items()}, batch_size=[4])
+    groups = {"actor": ["prop", "map"], "critic": ["prop"]}
+    actor = GroupMLPEncoderModel(
+        obs, groups, "actor", 2, hidden_dims=[8], obs_normalization=True,
+        encoder_cfgs={"prop": {"output_dim": 4, "hidden_dims": [8]}, "map": {"output_dim": 3}},
+        distribution_cfg={"class_name": "GaussianDistribution"},
+    )
+    critic = MLPModel(obs, groups, "critic", 1, hidden_dims=[8])
+    actor.update_normalization(obs)
+    projection = SymmetryProjection(actor, critic, specs, action)
+    projection.project_parameters_()
+    projection.project_normalizers_()
+    torch.testing.assert_close(actor(mirror), action(actor(obs)))
+    torch.testing.assert_close(critic(mirror), critic(obs))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
@@ -126,17 +159,18 @@ def test_symmetry_uses_environment_default_augmentor() -> None:
     assert symmetry.env is env
 
 
-def test_resolve_symmetry_augmentation_enables_default_rollout_augmentation() -> None:
+def test_resolve_symmetry_config_attaches_env() -> None:
+    """Keep the configured mode when binding the environment."""
     env = object()
-    algorithm_cfg = {"symmetry_augmentation": True, "symmetry_cfg": None}
+    algorithm_cfg = {"symmetry_cfg": {"method": "symmetry_augmentation"}}
 
     resolved = resolve_symmetry_config(algorithm_cfg, env)
 
-    assert resolved["symmetry_augmentation"] is True
-    assert resolved["symmetry_cfg"] == {"env": env}
+    assert resolved == {"symmetry_cfg": {"method": "symmetry_augmentation", "env": env}}
 
 
-def test_resolve_symmetry_augmentation_defaults_to_disabled() -> None:
+def test_resolve_symmetry_defaults_to_disabled() -> None:
+    """A disabled symmetry config must stay disabled."""
     resolved = resolve_symmetry_config({"symmetry_cfg": None}, object())
 
     assert resolved["symmetry_cfg"] is None
@@ -190,7 +224,7 @@ def test_symmetry_augments_rollout_minibatch_without_expanding_storage() -> None
     original_returns = batch.returns.clone()
     original_log_prob = batch.old_actions_log_prob.clone()
     original_batch_size = num_envs * num_steps
-    symmetry = Symmetry(env=FakeEnv(), batch_is_augmented=True)
+    symmetry = Symmetry(env=FakeEnv(), method="symmetry_augmentation")
 
     symmetry.augment_batch(batch, original_batch_size=original_batch_size)
 

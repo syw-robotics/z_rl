@@ -416,14 +416,8 @@ class ZRlPpoAlgorithmCfg:
     Matches ``torch.nn.parallel.DistributedDataParallel``'s default ``bucket_cap_mb``.
     """
 
-    symmetry_augmentation: bool = False
-    """Whether to append mirrored samples to each rollout mini-batch. Defaults to False.
-
-    The rollout buffer keeps only the original transitions; augmentation is applied lazily during PPO updates.
-    """
-
     symmetry_cfg: ZRlSymmetryCfg | None = None
-    """Optional mirror-loss and diagnostic settings."""
+    """Optional symmetry training and diagnostic settings."""
 
 
 @configclass
@@ -477,6 +471,23 @@ class ZRlMoEPpoAlgorithmCfg(ZRlPpoAlgorithmCfg):
 
     This is ``KL(mean_gate || uniform)`` and is the term that targets unused experts.
     """
+
+
+@configclass
+class ZRlNablaPoAlgorithmCfg:
+    """Fit the actor to action targets computed from differentiable window returns."""
+
+    class_name: str = "z_rl.algorithms.nabla_po:NablaPO"
+    learning_rate: float = MISSING
+    gamma: float = MISSING
+    step_rms: float = MISSING
+    """RMS target displacement in physical control units."""
+
+    clip: float = MISSING
+    """Gradient norm limit as a multiple of the median nonzero norm."""
+
+    action_noise: float = MISSING
+    regression_steps: int = MISSING
 
 
 #########################
